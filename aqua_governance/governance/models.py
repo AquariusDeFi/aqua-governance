@@ -1,6 +1,7 @@
 import requests
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 
 from aqua_governance.governance.onchain_actions import derive_proposal_onchain_action_args
@@ -542,7 +543,37 @@ class DaoCursor(models.Model):
     checked_at = models.DateTimeField(null=True)
 
 
+class DaoLedger(models.Model):
+    sequence = models.PositiveBigIntegerField(primary_key=True)
+    ledger_hash = models.CharField(max_length=64)
+    closed_at = models.PositiveBigIntegerField(db_index=True)
+
+
+class DaoProposalTerm(models.Model):
+    contract_id = models.PositiveBigIntegerField(db_index=True)
+    ledger = models.ForeignKey(DaoLedger, on_delete=models.CASCADE)
+    starts = models.PositiveBigIntegerField()
+    ends = models.PositiveBigIntegerField()
+    status = models.PositiveSmallIntegerField()
+
+    class Meta:
+        unique_together = [('contract_id', 'ledger')]
+
+
+class DaoBallotChange(models.Model):
+    contract_id = models.PositiveBigIntegerField(db_index=True)
+    voter = models.CharField(max_length=56)
+    ledger = models.ForeignKey(DaoLedger, on_delete=models.CASCADE)
+    amounts = models.JSONField()
+
+    class Meta:
+        unique_together = [('contract_id', 'voter', 'ledger')]
+
+
 class DaoProposal(models.Model):
+    linked_classic = models.BooleanField(default=True)
+    # Fields awaiting cutover for a linked Classic record. Ledger projection continues in shadow.
+    shadow_fields = models.JSONField(default=dict, encoder=DjangoJSONEncoder)
     last_keeper_attempt = models.PositiveBigIntegerField(default=0)
     proposal = models.OneToOneField(Proposal, on_delete=models.PROTECT, related_name='dao')
     contract_id = models.PositiveBigIntegerField(unique=True)

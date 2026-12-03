@@ -159,7 +159,7 @@ when restoring a service, so public IDs and proposal text survive recovery.
 
 Set `DAO_RELEASE_WEEK` to the release Monday in UTC (`YYYY-MM-DD`) to close it
 in the booking API. Finish active Classic votes and run
-`python manage.py export_dao_proposals > governance-import.json` before the
+`python manage.py export_dao_proposals --stage binding > governance-import.json` before the
 operator import. Each record contains `legacy_id`, `creator`, `proposal_type`,
 `content_hash`, `content_version`, `actions` and `voting_starts`. A null
 start means an open discussion. The content hash is the lowercase hexadecimal
@@ -187,3 +187,24 @@ permissionless DAO finalization and execution. Keep the existing asset-registry
 manager key as an operator fallback. The DAO job persists one signed,
 time-bounded transaction before submission and polls it across restarts. The
 Classic registry execution job is disabled at cutover.
+
+During the DAO shadow period, imported Classic discussions retain their original
+booking, editing and result paths. At binding, run `export_dao_proposals --stage binding` for prepaid slots only.
+Close Classic edits, new proposals and new bookings before running
+`export_dao_proposals --stage cutover`. Import its new prepaid slots first,
+then the remaining open discussions with their final paid content. A newly paid Classic slot is exported with the same legacy ID and voting
+term for `import_legacy_booking`. A changed content hash or version blocks
+export and is reported by the health endpoint. Reconcile the commitment through
+the creator-authorized contract update before switching. The operator import
+cannot overwrite the creator's content. Wait for healthy indexed coverage,
+zero outstanding imports and `import_ready` before enabling DAO writes. Run
+`sync_dao_governance` at cutover to publish staged contract fields on the
+existing proposal rows.
+
+Apply migrations and run the continuous DAO listener from the actual instance
+creation ledger. An existing cursor fills missing history from the same
+verified deployment using the configured archive source or archive replay.
+The local `/api/dao-vote-snapshot/?at=<unix>` response binds the last close
+at or before the timestamp to a network, contract, proposal and content digest.
+Voting terms include their start and exclude their end. Uncovered timestamps
+return 503. Each page carries the same digest of the complete result.

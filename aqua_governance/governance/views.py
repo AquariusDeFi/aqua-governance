@@ -17,6 +17,7 @@ from rest_framework.viewsets import GenericViewSet
 from stellar_sdk import TransactionEnvelope
 
 from aqua_governance.governance.dao.api import ballot_page, booking_response, content_response
+from aqua_governance.governance.dao.content import is_shadow
 from aqua_governance.governance import proposal_transactions
 from aqua_governance.governance.exceptions import build_asset_proposal_conflict_detail
 from aqua_governance.governance.filters import (
@@ -122,7 +123,7 @@ class LogVoteView(ListModelMixin, GenericViewSet):
         proposal_id = request.query_params.get('proposal_id')
         if proposal_id and proposal_id.isdecimal() and len(proposal_id) <= 19:
             row = DaoProposal.objects.filter(proposal_id=proposal_id, proposal__hide=False).first()
-            if row:
+            if row and not is_shadow(row):
                 return ballot_page(self, row)
         return super().list(request, *args, **kwargs)
 
@@ -195,7 +196,7 @@ class ProposalViewSet(
         instance = self.get_object()
         if settings.DAO_VOTING_ENABLED:
             return content_response(request.data, instance)
-        if hasattr(instance, 'dao'):
+        if hasattr(instance, 'dao') and not is_shadow(instance.dao):
             return Response({'detail': 'The DAO write path has not opened.'}, status=409)
         return super().update(request, *args, **kwargs)
 
@@ -241,7 +242,7 @@ class ProposalViewSet(
         proposal = self.get_object()
         if settings.DAO_VOTING_ENABLED:
             return booking_response(request.data, proposal)
-        if hasattr(proposal, 'dao'):
+        if hasattr(proposal, 'dao') and not is_shadow(proposal.dao):
             return Response({'detail': 'The DAO write path has not opened.'}, status=409)
         serializer = serializers_v2.SubmitSerializer(proposal, data=request.data)
         serializer.is_valid(raise_exception=True)

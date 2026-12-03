@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from stellar_sdk import StrKey
 
 from aqua_governance.governance.asset_tokens import derive_asset_contract_address
-from aqua_governance.governance.dao.content import TYPES, register_content
+from aqua_governance.governance.dao.content import TYPES, is_shadow, register_content
 from aqua_governance.governance.models import DaoBallot, DaoProposal, ProposalQueueSlot
 from aqua_governance.governance.proposal_queue import validate_weekly_queue_slot
 from aqua_governance.governance.serializer_fields import QuillField
@@ -19,7 +19,7 @@ class ProposalRepresentation:
     def to_representation(self, instance):
         values = super().to_representation(instance)
         dao = values.get('dao')
-        if dao is None:
+        if dao is None or is_shadow(instance.dao):
             values.pop('dao', None)
         elif dao['quorum_bps'] is not None:
             values['percent_for_quorum'] = dao['quorum_bps'] / 100
@@ -79,8 +79,8 @@ class ContentSerializer(serializers.Serializer):
 
 
 class BookingSerializer(serializers.Serializer):
-    new_start_at = serializers.DateTimeField()
-    new_end_at = serializers.DateTimeField()
+    start_at = serializers.DateTimeField()
+    end_at = serializers.DateTimeField()
 
 
 def content_response(data, proposal=None, asset=False):
@@ -130,9 +130,13 @@ def content_response(data, proposal=None, asset=False):
 def booking_response(data, proposal):
     if not hasattr(proposal, 'dao'):
         return Response({'detail': 'The Classic proposal must be imported before booking.'}, status=409)
-    serializer = BookingSerializer(data=data)
+    payload = dict(data.items())
+    for name in ('start_at', 'end_at'):
+        if name not in payload and 'new_' + name in payload:
+            payload[name] = payload['new_' + name]
+    serializer = BookingSerializer(data=payload)
     serializer.is_valid(raise_exception=True)
-    start, end = serializer.validated_data['new_start_at'], serializer.validated_data['new_end_at']
+    start, end = serializer.validated_data['start_at'], serializer.validated_data['end_at']
     try:
         validate_weekly_queue_slot(start, end)
     except DjangoValidationError as exc:

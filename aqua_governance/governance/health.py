@@ -7,7 +7,8 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_safe
 
-from aqua_governance.governance.models import AssetToken, DaoCursor, Proposal
+from aqua_governance.governance.dao.content import export_proposals
+from aqua_governance.governance.models import AssetToken, DaoCursor, DaoLedger, Proposal
 
 
 @never_cache
@@ -30,11 +31,20 @@ def health(request):
             ).first()
             lag = row.observed_tip - row.ledger if row else None
             stale = not row or not row.checked_at or row.checked_at < timezone.now() - timedelta(minutes=5)
+            covered = bool(row and DaoLedger.objects.filter(sequence=row.ledger).exists())
+            try:
+                pending = sum(1 for _ in export_proposals(timezone.now(), 'cutover'))
+                mismatch = None
+            except ValueError as exc:
+                pending, mismatch = None, str(exc)
             dao = {
+                'import_ready': covered and pending == 0 and not mismatch,
+                'pending_imports': pending,
+                'import_error': mismatch,
                 'ledger': row.ledger if row else None,
                 'lag': lag,
                 'stale': bool(stale),
-                'healthy': bool(row and not stale and lag <= settings.DAO_MAX_LAG_LEDGERS),
+                'healthy': bool(covered and not stale and lag <= settings.DAO_MAX_LAG_LEDGERS),
             }
     except DatabaseError:
         return JsonResponse({'status': 'unavailable'}, status=503)

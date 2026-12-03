@@ -12,7 +12,7 @@ class ContractGovernanceTests(TestCase):
     def test_discussion_export_commits_current_title_and_html(self):
         creator = Keypair.from_raw_ed25519_seed(bytes(32)).public_key
         proposal = make_general_proposal(proposed_by=creator, title='AQUA', text=_quill_text('<p>Vote</p>'))
-        rows = list(export_proposals(datetime(2026, 12, 3, tzinfo=timezone.utc)))
+        rows = list(export_proposals(datetime(2026, 12, 3, tzinfo=timezone.utc), 'cutover'))
         digest = content_hash(creator, 'GENERAL', 'AQUA', '<p>Vote</p>')
         self.assertEqual(digest, '51aa97e426d5370c3347495563ffc4da7f0d035de53caad51f06240521d7d4d9')
         self.assertEqual(

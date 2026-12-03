@@ -1,7 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from aqua_governance.governance.dao.content import TYPES, content_hash, lock_content, quill
+from django.conf import settings
+from django.db.models import F
+
+from aqua_governance.governance.dao.content import TYPES, content_hash, is_shadow, lock_content, quill
 from aqua_governance.governance.models import (
     AssetToken,
     DaoBallot,
@@ -22,6 +25,46 @@ def tokens(value):
     return Decimal(f'{int(value)}e-7')
 
 
+def update_proposal(row, fields):
+    if is_shadow(row):
+        if 'text' in fields:
+            fields['text'] = fields['text'].json_string
+        row.shadow_fields.update(fields)
+        row.save(update_fields=['shadow_fields'])
+    else:
+        Proposal.objects.filter(pk=row.proposal_id).update(**fields)
+
+
+def publish_shadow():
+    if not settings.DAO_VOTING_ENABLED:
+        return
+    for row in DaoProposal.objects.select_for_update().exclude(shadow_fields={}).select_related('proposal'):
+        fields = row.shadow_fields
+        proposal = row.proposal
+        if row.content_version != proposal.version or row.content_hash != content_hash(
+            proposal.proposed_by, proposal.proposal_type, proposal.title, proposal.text.html,
+        ):
+            raise ValueError(f'Legacy proposal {row.legacy_id} content differs from its indexed DAO commitment.')
+        if proposal.proposal_status == Proposal.QUEUED and (
+            row.status != 1 or not proposal.start_at or not fields.get('start_at')
+            or proposal.start_at != datetime.fromisoformat(fields['start_at'].replace('Z', '+00:00'))
+            or proposal.end_at != datetime.fromisoformat(fields['end_at'].replace('Z', '+00:00'))
+        ):
+            raise ValueError(f'Legacy proposal {row.legacy_id} has an unconfirmed prepaid DAO term.')
+        # The confirmed Classic preimage already has the verified contract hash.
+        fields.pop('title', None)
+        fields.pop('text', None)
+        Proposal.objects.filter(pk=proposal.pk).update(**fields)
+        if row.status == 1 and fields.get('start_at'):
+            ProposalQueueSlot.objects.update_or_create(
+                proposal=proposal, defaults={'start_at': fields['start_at'], 'end_at': fields['end_at']},
+            )
+        else:
+            ProposalQueueSlot.objects.filter(proposal=proposal).delete()
+        row.shadow_fields = {}
+        row.save(update_fields=['shadow_fields'])
+
+
 def project_state(contract_id, state, legacy, actions, now):
     row = DaoProposal.objects.select_related('proposal').filter(contract_id=contract_id).first()
     digest = state['content_hash'].hex()
@@ -38,19 +81,22 @@ def project_state(contract_id, state, legacy, actions, now):
         if proposal and (
             proposal.proposed_by != creator
             or proposal.proposal_type != kind
-            or proposal.version != state['content_version']
-            or content_hash(creator, kind, proposal.title, proposal.text.html) != digest
+            or (settings.DAO_VOTING_ENABLED and (
+                proposal.version != state['content_version']
+                or content_hash(creator, kind, proposal.title, proposal.text.html) != digest
+            ))
         ):
             raise ValueError(f'Legacy proposal {legacy} differs from imported content.')
         if proposal and actions and proposal.asset_contract_address != actions[0]['asset'].address:
             raise ValueError(f'Legacy proposal {legacy} differs from imported asset.')
+    linked_classic = proposal is not None
     if proposal is None:
         # Chain data must not invoke the Classic creation hook (supply HTTP call and vote issuers).
         (proposal,) = Proposal.objects.bulk_create([Proposal(title='', text=quill(''), proposed_by=creator)])
     if not row:
-        row = DaoProposal(proposal=proposal, contract_id=contract_id, legacy_id=legacy)
+        row = DaoProposal(proposal=proposal, contract_id=contract_id, legacy_id=legacy, linked_classic=linked_classic)
     changed = bool(row.content_hash and row.content_version != state['content_version'])
-    if changed:
+    if changed and not is_shadow(row):
         HistoryProposal.objects.create(
             proposal=proposal,
             version=proposal.version,
@@ -92,8 +138,10 @@ def project_state(contract_id, state, legacy, actions, now):
             3: Proposal.ONCHAIN_EXECUTION_SKIPPED,
         }.get(row.status, Proposal.ONCHAIN_EXECUTION_PENDING)
     fields['ice_circulating_supply'] = tokens(int(row.epoch_supply or 0) + int(row.added_supply or 0))
-    Proposal.objects.filter(pk=proposal.pk).update(**fields)
     row.save()
+    update_proposal(row, fields)
+    if is_shadow(row):
+        return
     if end and row.status == 1:
         ProposalQueueSlot.objects.update_or_create(
             proposal=proposal,
@@ -125,12 +173,12 @@ def project(operation, sequence, now):
             row = DaoProposal.objects.get(contract_id=proposal_id)
             row.added_supply = tally['added_supply']
             row.save(update_fields=['added_supply'])
-            Proposal.objects.filter(pk=row.proposal_id).update(
-                vote_for_result=tokens(tally['votes_for']),
-                vote_against_result=tokens(tally['votes_against']),
-                vote_abstain_result=tokens(tally['votes_abstain']),
-                ice_circulating_supply=tokens(int(row.epoch_supply or 0) + row.added_supply),
-            )
+            update_proposal(row, {
+                'vote_for_result': tokens(tally['votes_for']),
+                'vote_against_result': tokens(tally['votes_against']),
+                'vote_abstain_result': tokens(tally['votes_abstain']),
+                'ice_circulating_supply': tokens(int(row.epoch_supply or 0) + row.added_supply),
+            })
     for topic, data in operation.events:
         name = topic[0]
         if name not in ('voted', 'proposal_finalized', 'proposal_executed', 'asset_action'):
@@ -165,14 +213,17 @@ def project(operation, sequence, now):
                 },
             )
         else:
-            Proposal.objects.filter(pk=row.proposal_id).update(onchain_execution_tx_hash=operation.transaction_hash)
+            update_proposal(row, {'onchain_execution_tx_hash': operation.transaction_hash})
 
 
 def advance_clock(now):
     current = timestamp(now)
-    Proposal.objects.filter(
+    proposals = Proposal.objects.all()
+    if not settings.DAO_VOTING_ENABLED:
+        proposals = proposals.exclude(dao__legacy_id=F('pk'), dao__linked_classic=True)
+    proposals.filter(
         dao__status=0, proposal_status=Proposal.DISCUSSION, last_updated_at__lte=current - timedelta(days=30),
     ).update(proposal_status=Proposal.EXPIRED)
-    Proposal.objects.filter(dao__status=1, proposal_status=Proposal.QUEUED, start_at__lte=current).update(
+    proposals.filter(dao__status=1, proposal_status=Proposal.QUEUED, start_at__lte=current).update(
         proposal_status=Proposal.VOTING,
     )

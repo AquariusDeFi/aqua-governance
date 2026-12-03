@@ -11,6 +11,7 @@ class Operation:
     transaction_hash: str
     changes: list
     events: list
+    deployed: bool = False
 
 
 def operations(meta, contract):
@@ -25,12 +26,17 @@ def operations(meta, contract):
             raise ValueError(f'Unsupported transaction meta v{tx_meta.v}.')
         for op in tx_meta.v4.operations:
             changes, events = [], []
+            deployed = False
             for change in op.changes.ledger_entry_changes:
                 entry = change.created or change.updated or getattr(change, 'restored', None)
                 if entry is None or entry.data.contract_data is None:
                     continue
                 data = entry.data.contract_data
                 if Address.from_xdr_sc_address(data.contract).address != contract:
+                    continue
+                if data.key.type == xdr.SCValType.SCV_LEDGER_KEY_CONTRACT_INSTANCE:
+                    if change.created and data.val.type == xdr.SCValType.SCV_CONTRACT_INSTANCE:
+                        deployed = True
                     continue
                 key = scval.to_native(data.key)
                 if isinstance(key, list) and key[0] in ('Proposal', 'ProposalTally', 'ProposalActions'):
@@ -43,8 +49,8 @@ def operations(meta, contract):
                 ):
                     topic = [scval.to_native(v) for v in event.body.v0.topics]
                     events.append((topic, scval.to_native(event.body.v0.data)))
-            if changes or events:
-                yield Operation(tx.result.transaction_hash.hash.hex(), changes, events)
+            if changes or events or deployed:
+                yield Operation(tx.result.transaction_hash.hash.hex(), changes, events, deployed)
 
 
 def decode(row):
