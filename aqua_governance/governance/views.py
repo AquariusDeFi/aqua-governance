@@ -203,7 +203,7 @@ class ProposalViewSet(
     @action(detail=True, methods=['get'])
     def ballots(self, request, pk=None):
         proposal = self.get_object()
-        if not hasattr(proposal, 'dao'):
+        if not hasattr(proposal, 'dao') or is_shadow(proposal.dao):
             raise Http404
         return ballot_page(self, proposal.dao)
 

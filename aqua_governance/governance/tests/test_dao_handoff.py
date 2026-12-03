@@ -30,6 +30,25 @@ class ShadowGovernanceTests(TestCase):
         )
         self.path = '/api/proposal/{0}/submit/'.format(self.p.pk)
 
+    def test_linked_proposal_filters_and_ballots_follow_its_current_vote_source(self):
+        from aqua_governance.governance.models import DaoBallot
+        from aqua_governance.governance.tests.test_proposal_vote_owner_filters import _make_vote
+
+        classic_voter = Keypair.from_raw_ed25519_seed(bytes([43]) * 32).public_key
+        dao_voter = Keypair.from_raw_ed25519_seed(bytes([44]) * 32).public_key
+        self.dao.status = 1
+        self.dao.save(update_fields=['status'])
+        _make_vote(self.p, classic_voter, 'classic-vote', claimed=False)
+        DaoBallot.objects.create(proposal=self.dao, voter=dao_voter, votes_for=1, votes_against=0,
+                                 votes_abstain=0, base=1, added=0, ledger=10)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), self.settings(DAO_VOTING_ENABLED=enabled):
+                for voter, expected in ((classic_voter, not enabled), (dao_voter, enabled)):
+                    response = self.client.get('/api/proposal/', {'vote_owner_public_key': voter, 'active': 'true'})
+                    self.assertEqual(response.json()['count'], int(expected))
+                ballots = self.client.get('/api/proposal/{0}/ballots/'.format(self.p.pk))
+                self.assertEqual(ballots.status_code, 200 if enabled else 404)
+
     def test_binding_exports_only_paid_terms_and_cutover_exports_the_final_paid_content(self):
         self.dao.delete()
         paid = make_general_proposal()

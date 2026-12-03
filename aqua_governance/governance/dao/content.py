@@ -65,11 +65,15 @@ def register_content(creator, proposal_type, title, html):
     return digest
 
 
-def classic_proposals():
+def classic_vote_source():
     query = Q(dao__isnull=True)
     if not settings.DAO_VOTING_ENABLED:
         query |= Q(dao__legacy_id=F('pk'), dao__linked_classic=True)
-    return Proposal.objects.filter(query)
+    return query
+
+
+def classic_proposals():
+    return Proposal.objects.filter(classic_vote_source())
 
 
 def is_shadow(dao):
