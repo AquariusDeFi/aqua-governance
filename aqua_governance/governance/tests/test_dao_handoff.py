@@ -49,6 +49,19 @@ class ShadowGovernanceTests(TestCase):
                 ballots = self.client.get('/api/proposal/{0}/ballots/'.format(self.p.pk))
                 self.assertEqual(ballots.status_code, 200 if enabled else 404)
 
+    def test_dao_proposal_hides_superseded_classic_votes_in_nested_results(self):
+        from aqua_governance.governance.models import DaoBallot
+        from aqua_governance.governance.tests.test_proposal_vote_owner_filters import _make_vote
+
+        voter = self.p.proposed_by
+        _make_vote(self.p, voter, 'former-classic-vote', claimed=False)
+        DaoBallot.objects.create(proposal=self.dao, voter=voter, votes_for=1, votes_against=0,
+                                 votes_abstain=0, base=1, added=0, ledger=10)
+        for live in (False, True):
+            with self.subTest(live=live), self.settings(DAO_VOTING_ENABLED=live):
+                row, = self.client.get('/api/proposal/', {'vote_owner_public_key': voter}).json()['results']
+                self.assertEqual(len(row['logvote_set']), 0 if live else 1)
+
     def test_binding_exports_only_paid_terms_and_cutover_exports_the_final_paid_content(self):
         self.dao.delete()
         paid = make_general_proposal()

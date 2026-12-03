@@ -3,7 +3,7 @@ from typing import Optional
 from django.db.models import Exists, OuterRef, Prefetch
 from rest_framework.filters import BaseFilterBackend
 
-from aqua_governance.governance.dao.content import classic_vote_source
+from aqua_governance.governance.dao.content import classic_proposals, classic_vote_source
 from aqua_governance.governance.models import DaoBallot, Proposal, LogVote
 from aqua_governance.governance.vote_eligibility import eligible_votes
 
@@ -18,7 +18,7 @@ def is_active_vote_query(request) -> bool:
 
 
 def build_logvote_prefetch(request, public_key: Optional[str] = None) -> Prefetch:
-    queryset = eligible_votes(LogVote.objects.all())
+    queryset = eligible_votes(LogVote.objects.filter(proposal__in=classic_proposals()))
     if public_key:
         queryset = queryset.filter(account_issuer=public_key)
     if is_active_vote_query(request):
