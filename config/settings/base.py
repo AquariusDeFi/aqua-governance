@@ -262,3 +262,13 @@ ONCHAIN_TX_POLL_INTERVAL_SECONDS = env.int('ONCHAIN_TX_POLL_INTERVAL_SECONDS', d
 # --------------------------------------------------------------------------
 
 DEFAULT_DISCORD_URL = 'https://discord.com/channels/862710317825392660/1046931670458187836'
+
+# Enable indexing before changing the source of new governance writes.
+DAO_CONTRACT_ID = env('DAO_CONTRACT_ID', default='')
+DAO_DEPLOYMENT_LEDGER = env.int('DAO_DEPLOYMENT_LEDGER', default=0)
+DAO_VOTING_ENABLED = env.bool('DAO_VOTING_ENABLED', default=False)
+DAO_ARCHIVE_RPC_URL = env('DAO_ARCHIVE_RPC_URL', default='')
+DAO_LEDGER_BATCH_SIZE = env.int('DAO_LEDGER_BATCH_SIZE', default=16)
+DAO_MAX_LAG_LEDGERS = env.int('DAO_MAX_LAG_LEDGERS', default=60)
+DAO_RELEASE_WEEK = env('DAO_RELEASE_WEEK', default='')  # YYYY-MM-DD, Monday UTC
+DAO_KEEPER_SECRET = env('DAO_KEEPER_SECRET', default='')

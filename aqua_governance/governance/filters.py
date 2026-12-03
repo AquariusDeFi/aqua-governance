@@ -3,7 +3,7 @@ from typing import Optional
 from django.db.models import Exists, OuterRef, Prefetch
 from rest_framework.filters import BaseFilterBackend
 
-from aqua_governance.governance.models import Proposal, LogVote
+from aqua_governance.governance.models import DaoBallot, Proposal, LogVote
 from aqua_governance.governance.vote_eligibility import eligible_votes
 
 ACTIVE_QUERY_VALUES = {'1', 'true', 'yes', 'on'}
@@ -31,7 +31,12 @@ def apply_vote_owner_queryset_filters(queryset, request, public_key: Optional[st
         votes = votes.filter(account_issuer=public_key)
     if is_active_vote_query(request):
         votes = votes.filter(claimed=False)
-    return queryset.filter(Exists(votes))
+    ballots = DaoBallot.objects.filter(proposal__proposal_id=OuterRef('pk'))
+    if public_key:
+        ballots = ballots.filter(voter=public_key)
+    if is_active_vote_query(request):
+        ballots = ballots.filter(proposal__status=1)
+    return queryset.filter(Exists(votes) | Exists(ballots))
 
 
 class HideFilterBackend(BaseFilterBackend):  # TODO: remove it

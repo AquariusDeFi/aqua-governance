@@ -16,6 +16,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.viewsets import GenericViewSet
 from stellar_sdk import TransactionEnvelope
 
+from aqua_governance.governance.dao.api import ballot_page, booking_response, content_response
 from aqua_governance.governance import proposal_transactions
 from aqua_governance.governance.exceptions import build_asset_proposal_conflict_detail
 from aqua_governance.governance.filters import (
@@ -30,7 +31,14 @@ from aqua_governance.governance.filters import (
     build_logvote_prefetch,
     is_active_vote_query,
 )
-from aqua_governance.governance.models import AssetToken, LogVote, Proposal, HistoryProposal, ProposalQueueSlot
+from aqua_governance.governance.models import (
+    AssetToken,
+    DaoProposal,
+    HistoryProposal,
+    LogVote,
+    Proposal,
+    ProposalQueueSlot,
+)
 from aqua_governance.governance.proposal_queue import get_max_booking_datetime
 from aqua_governance.governance.proposal_queue_slots import true_queue_slot_occupancy_q
 from aqua_governance.governance.pagination import CustomPageNumberPagination
@@ -110,6 +118,14 @@ class LogVoteView(ListModelMixin, GenericViewSet):
     ordering = ["-created_at"]
     ordering_fields = ["created_at", "amount", "vote_choice", "account_issuer"]
 
+    def list(self, request, *args, **kwargs):
+        proposal_id = request.query_params.get('proposal_id')
+        if proposal_id and proposal_id.isdecimal() and len(proposal_id) <= 19:
+            row = DaoProposal.objects.filter(proposal_id=proposal_id, proposal__hide=False).first()
+            if row:
+                return ballot_page(self, row)
+        return super().list(request, *args, **kwargs)
+
 
 class ProposalViewSet(
     ListModelMixin,
@@ -118,7 +134,7 @@ class ProposalViewSet(
     RetrieveModelMixin,
     GenericViewSet,
 ):
-    queryset = Proposal.objects.filter(hide=False).exclude(id=65)
+    queryset = Proposal.objects.filter(hide=False).exclude(id=65, dao__isnull=True).select_related('dao')
     permission_classes = (AllowAny,)
     serializer_class = serializers_v2.ProposalDetailSerializer
     pagination_class = CustomPageNumberPagination
@@ -135,7 +151,7 @@ class ProposalViewSet(
         queryset = super(ProposalViewSet, self).get_queryset().prefetch_related(
             Prefetch("history_proposal", HistoryProposal.objects.filter(hide=False))
         )
-        if self.action != "retrieve" and self.action != "list":
+        if self.action not in ('retrieve', 'list', 'ballots'):
             queryset = queryset.exclude(proposal_status=Proposal.EXPIRED)
 
         if self.action == "submit_proposal":
@@ -147,7 +163,7 @@ class ProposalViewSet(
         if self.action == "update" or self.action == "partial_update":
             queryset = queryset.filter(proposal_status=Proposal.DISCUSSION)
         if self.action == "check_proposal_payment":
-            return queryset.exclude(action=Proposal.NONE)
+            return queryset if settings.DAO_VOTING_ENABLED else queryset.exclude(action=Proposal.NONE)
         queryset = queryset.filter(draft=False)
         has_vote_owner_filter = bool(self.request.query_params.get('vote_owner_public_key'))
         if self.action == "list" and is_active_vote_query(self.request) and not has_vote_owner_filter:
@@ -169,6 +185,26 @@ class ProposalViewSet(
             return serializers_v2.ProposalDetailSerializer
 
         return super().get_serializer_class()
+
+    def create(self, request, *args, **kwargs):
+        if settings.DAO_VOTING_ENABLED:
+            return content_response(request.data)
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if settings.DAO_VOTING_ENABLED:
+            return content_response(request.data, instance)
+        if hasattr(instance, 'dao'):
+            return Response({'detail': 'The DAO write path has not opened.'}, status=409)
+        return super().update(request, *args, **kwargs)
+
+    @action(detail=True, methods=['get'])
+    def ballots(self, request, pk=None):
+        proposal = self.get_object()
+        if not hasattr(proposal, 'dao'):
+            raise Http404
+        return ballot_page(self, proposal.dao)
 
     def _reject_declared_owner_mismatch(self, proposal, data):
         """Input-consistency check - NOT an authorization control.
@@ -203,6 +239,10 @@ class ProposalViewSet(
     @action(detail=True, methods=["post"], url_path="submit", url_name="submit-proposal")
     def submit_proposal(self, request, pk=None):
         proposal = self.get_object()
+        if settings.DAO_VOTING_ENABLED:
+            return booking_response(request.data, proposal)
+        if hasattr(proposal, 'dao'):
+            return Response({'detail': 'The DAO write path has not opened.'}, status=409)
         serializer = serializers_v2.SubmitSerializer(proposal, data=request.data)
         serializer.is_valid(raise_exception=True)
         self._reject_declared_owner_mismatch(proposal, serializer.validated_data)
@@ -213,6 +253,8 @@ class ProposalViewSet(
     def check_proposal_payment(self, request, pk=None):
         proposal = self.get_object()
 
+        if settings.DAO_VOTING_ENABLED:
+            return Response(serializers_v2.ProposalDetailSerializer(proposal).data)
         result = proposal_transactions.check_transaction(proposal)
         if result and result.get('outcome') == 'asset_proposal_conflict':
             return Response(
@@ -245,9 +287,14 @@ class ProposalViewSet(
 
 
 class AssetProposalViewSet(CreateModelMixin, GenericViewSet):
+    def create(self, request, *args, **kwargs):
+        if settings.DAO_VOTING_ENABLED:
+            return content_response(request.data, asset=True)
+        return super().create(request, *args, **kwargs)
+
     permission_classes = (AllowAny,)
     serializer_class = serializers_v2.AssetProposalCreateSerializer
-    queryset = Proposal.objects.filter(hide=False).exclude(id=65)
+    queryset = Proposal.objects.filter(hide=False).exclude(id=65, dao__isnull=True).select_related('dao')
 
 
 class ProposalQueueViewSet(ListModelMixin, GenericViewSet):
@@ -272,4 +319,6 @@ class ProposalQueueViewSet(ListModelMixin, GenericViewSet):
         response = super().list(request, *args, **kwargs)
         response.data["max_booking_datetime"] = get_max_booking_datetime()
         response.data["booking_horizon_weeks"] = settings.PROPOSAL_QUEUE_BOOKING_HORIZON_WEEKS
+        if settings.DAO_RELEASE_WEEK:
+            response.data['release_week'] = settings.DAO_RELEASE_WEEK
         return response
