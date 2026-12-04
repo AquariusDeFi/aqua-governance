@@ -51,3 +51,8 @@ def setup_periodic_tasks(sender, **kwargs):
             },
         }
     )
+
+    if settings.DAO_CONTRACT_ID:
+        for name in ('task_sync_dao_governance', 'task_settle_dao_governance'):
+            task = f'aqua_governance.governance.tasks.{name}'
+            app.conf.beat_schedule[task] = {'task': task, 'schedule': 5.0, 'args': ()}

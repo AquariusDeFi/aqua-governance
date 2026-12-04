@@ -11,6 +11,8 @@ from stellar_sdk import Server
 from stellar_sdk.soroban_rpc import GetTransactionStatus
 
 from aqua_governance.governance import proposal_transactions
+from aqua_governance.governance.dao import indexer, keeper
+from aqua_governance.governance.dao.content import classic_proposals
 from aqua_governance.governance.db_locks import (
     _release_payment_sweep_lock,
     _try_acquire_payment_sweep_lock,
@@ -33,7 +35,7 @@ def _start_due_scheduled_proposals(now) -> int:
     with transaction.atomic():
         acquire_proposal_transition_lock()
         proposals = list(
-            Proposal.objects.filter(
+            classic_proposals().filter(
                 hide=False,
                 draft=False,
                 action=Proposal.NONE,
@@ -73,7 +75,7 @@ def _start_due_scheduled_proposals(now) -> int:
 
 
 def _finish_due_voting_proposals(now) -> None:
-    proposals = Proposal.objects.filter(
+    proposals = classic_proposals().filter(
         hide=False,
         draft=False,
         proposal_status=Proposal.VOTING,
@@ -88,7 +90,7 @@ def _finish_due_voting_proposals(now) -> None:
 
 def _expire_stale_slotless_discussion_proposals(now) -> int:
     expired_period = now - settings.EXPIRED_TIME
-    return Proposal.objects.filter(
+    return classic_proposals().filter(
         hide=False,
         draft=False,
         action=Proposal.NONE,
@@ -101,7 +103,7 @@ def _expire_stale_slotless_discussion_proposals(now) -> int:
 def _mark_stale_in_progress_onchain_executions_for_review() -> None:
     cutoff = timezone.now() - timedelta(seconds=settings.ONCHAIN_EXECUTION_LEASE_SECONDS)
     stale_ids = list(
-        Proposal.objects.filter(
+        classic_proposals().filter(
             proposal_status=Proposal.VOTED,
             onchain_execution_status=Proposal.ONCHAIN_EXECUTION_IN_PROGRESS,
             onchain_execution_tx_hash__isnull=True,
@@ -112,7 +114,7 @@ def _mark_stale_in_progress_onchain_executions_for_review() -> None:
     if not stale_ids:
         return
 
-    Proposal.objects.filter(id__in=stale_ids).update(
+    classic_proposals().filter(id__in=stale_ids).update(
         onchain_execution_status=Proposal.ONCHAIN_EXECUTION_REQUIRES_REVIEW,
     )
     logger.error(
@@ -135,7 +137,9 @@ def task_update_active_proposals():
     Update active proposals.
     """
     now = timezone.now()
-    active_proposals = Proposal.objects.filter(proposal_status=Proposal.VOTING, start_at__lte=now, end_at__gte=now)
+    active_proposals = classic_proposals().filter(
+        proposal_status=Proposal.VOTING, start_at__lte=now, end_at__gte=now,
+    )
 
     for proposal in active_proposals:
         task_update_proposal_results.delay(proposal.id)
@@ -151,6 +155,8 @@ def task_check_expired_proposals():
 
 @celery_app.task(ignore_result=True)
 def task_check_pending_proposal_payments():
+    if settings.DAO_VOTING_ENABLED:
+        return
     if not _try_acquire_payment_sweep_lock():
         logger.info('Payment sweep already running; skipping this tick.')
         return
@@ -163,7 +169,7 @@ def task_check_pending_proposal_payments():
         # Horizon has not found for the whole timeout leaves the sweep the same way; the
         # owner's /check_payment/ call still asks Horizon about it.
         proposals = (
-            Proposal.objects.filter(hide=False)
+            classic_proposals().filter(hide=False)
             .exclude(action=Proposal.NONE)
             .exclude(
                 action=Proposal.TO_CREATE,
@@ -199,8 +205,10 @@ def task_check_pending_proposal_payments():
 
 @celery_app.task(bind=True, ignore_result=True)
 def task_update_proposal_results(self, proposal_id: int, freezing_amount: bool = False):
+    if settings.DAO_VOTING_ENABLED or not classic_proposals().filter(pk=proposal_id).exists():
+        return
     if task_update_votes(proposal_id, freezing_amount) is False:
-        if freezing_amount and Proposal.objects.filter(
+        if freezing_amount and classic_proposals().filter(
             pk=proposal_id,
             proposal_type=Proposal.PROPOSAL_TYPE_GENERAL,
             proposal_status=Proposal.VOTED,
@@ -228,7 +236,7 @@ def _hold_incomplete_vote_snapshot(proposal_id: int, cause: str) -> None:
         ).first()
         if proposal is None:
             return
-        Proposal.objects.filter(pk=proposal.pk).update(
+        classic_proposals().filter(pk=proposal.pk).update(
             onchain_execution_status=Proposal.ONCHAIN_EXECUTION_REQUIRES_REVIEW,
         )
         if proposal.asset_token_id:
@@ -248,7 +256,7 @@ def task_update_votes(proposal_id: Optional[int] = None, freezing_amount: bool =
         # Accept historical bulk-update tasks already queued before their schedule was removed.
         return True
 
-    proposals = Proposal.objects.filter(id=proposal_id)
+    proposals = classic_proposals().filter(id=proposal_id)
     horizon_server = Server(settings.HORIZON_URL)
     complete = True
 
@@ -276,7 +284,9 @@ def task_update_votes(proposal_id: Optional[int] = None, freezing_amount: bool =
 
 @celery_app.task(ignore_result=True)
 def task_execute_onchain_action_send(proposal_id: int):
-    claimed = Proposal.objects.filter(
+    if settings.DAO_VOTING_ENABLED:
+        return
+    claimed = classic_proposals().filter(
         id=proposal_id,
         proposal_status=Proposal.VOTED,
         onchain_execution_status=Proposal.ONCHAIN_EXECUTION_PENDING,
@@ -302,7 +312,7 @@ def task_execute_onchain_action_send(proposal_id: int):
             proposal.id,
             proposal.onchain_action_type,
         )
-        Proposal.objects.filter(id=proposal_id).update(
+        classic_proposals().filter(id=proposal_id).update(
             onchain_execution_status=Proposal.ONCHAIN_EXECUTION_FAILED,
             onchain_execution_tx_hash=None,
             onchain_execution_submitted_at=None,
@@ -317,7 +327,7 @@ def task_execute_onchain_action_send(proposal_id: int):
             )
         return
 
-    Proposal.objects.filter(id=proposal_id).update(
+    classic_proposals().filter(id=proposal_id).update(
         onchain_execution_status=Proposal.ONCHAIN_EXECUTION_SUBMITTED,
         onchain_execution_tx_hash=tx_hash,
         onchain_execution_submitted_at=timezone.now(),
@@ -359,7 +369,7 @@ def _sync_asset_token_on_success(proposal_id: int) -> None:
 
 @celery_app.task(ignore_result=True)
 def task_poll_submitted_onchain_executions():
-    proposals = Proposal.objects.filter(
+    proposals = classic_proposals().filter(
         proposal_status=Proposal.VOTED,
         onchain_execution_status=Proposal.ONCHAIN_EXECUTION_SUBMITTED,
     ).exclude(onchain_execution_tx_hash__isnull=True)
@@ -384,7 +394,7 @@ def task_poll_submitted_onchain_executions():
                     proposal.onchain_execution_tx_hash,
                     next_poll_count,
                 )
-            Proposal.objects.filter(id=proposal.id).update(**update_kwargs)
+            classic_proposals().filter(id=proposal.id).update(**update_kwargs)
             if next_poll_count >= settings.ONCHAIN_TX_MAX_POLLS and proposal.is_asset_proposal and proposal.asset_token_id:
                 AssetToken.objects.filter(pk=proposal.asset_token_id).update(
                     contract_sync_status=AssetToken.CONTRACT_SYNC_REQUIRES_REVIEW,
@@ -409,7 +419,7 @@ def task_poll_submitted_onchain_executions():
                 update_kwargs = {'onchain_execution_poll_count': next_poll_count}
                 if next_poll_count >= settings.ONCHAIN_TX_MAX_POLLS:
                     update_kwargs['onchain_execution_status'] = Proposal.ONCHAIN_EXECUTION_REQUIRES_REVIEW
-                Proposal.objects.filter(id=proposal.id).update(**update_kwargs)
+                classic_proposals().filter(id=proposal.id).update(**update_kwargs)
                 if next_poll_count >= settings.ONCHAIN_TX_MAX_POLLS and proposal.is_asset_proposal and proposal.asset_token_id:
                     AssetToken.objects.filter(pk=proposal.asset_token_id).update(
                         contract_sync_status=AssetToken.CONTRACT_SYNC_REQUIRES_REVIEW,
@@ -429,7 +439,7 @@ def task_poll_submitted_onchain_executions():
                 getattr(result, 'result_xdr', None),
             )
             next_poll_count = proposal.onchain_execution_poll_count + 1
-            Proposal.objects.filter(id=proposal.id).update(
+            classic_proposals().filter(id=proposal.id).update(
                 onchain_execution_status=Proposal.ONCHAIN_EXECUTION_FAILED,
                 onchain_execution_poll_count=next_poll_count,
             )
@@ -455,7 +465,7 @@ def task_poll_submitted_onchain_executions():
                 proposal.onchain_execution_tx_hash,
                 next_poll_count,
             )
-        Proposal.objects.filter(id=proposal.id).update(**update_kwargs)
+        classic_proposals().filter(id=proposal.id).update(**update_kwargs)
         if next_poll_count >= settings.ONCHAIN_TX_MAX_POLLS and proposal.is_asset_proposal and proposal.asset_token_id:
             AssetToken.objects.filter(pk=proposal.asset_token_id).update(
                 contract_sync_status=AssetToken.CONTRACT_SYNC_REQUIRES_REVIEW,
@@ -469,9 +479,11 @@ def task_poll_submitted_onchain_executions():
 
 @celery_app.task(ignore_result=True)
 def task_retry_failed_onchain_executions():
+    if settings.DAO_VOTING_ENABLED:
+        return
     _mark_stale_in_progress_onchain_executions_for_review()
 
-    proposals = Proposal.objects.filter(
+    proposals = classic_proposals().filter(
         proposal_status=Proposal.VOTED,
         proposal_type__in=Proposal.ASSET_PROPOSAL_TYPES,
         onchain_execution_status__in=[
@@ -487,3 +499,14 @@ def task_retry_failed_onchain_executions():
         # proposal is already VOTED and its voted_amount snapshots must
         # not be overwritten by current (possibly melted/claimed) balances.
         update_proposal_final_results(proposal.id)
+
+
+@celery_app.task(ignore_result=True)
+def task_sync_dao_governance():
+    if settings.DAO_CONTRACT_ID:
+        indexer.sync()
+
+
+@celery_app.task(ignore_result=True)
+def task_settle_dao_governance():
+    keeper.tick()
