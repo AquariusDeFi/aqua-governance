@@ -5,14 +5,68 @@ from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from stellar_sdk import Address, Keypair
+from stellar_sdk import Address, Keypair, StrKey, scval, xdr
 
 from aqua_governance.governance.dao import indexer
 from aqua_governance.governance.dao.content import content_hash, export_proposals
-from aqua_governance.governance.dao.ledger import Operation
-from aqua_governance.governance.dao.projection import project
+from aqua_governance.governance.dao.ledger import Operation, decode_tally, operations
+from aqua_governance.governance.dao.projection import project, tokens
 from aqua_governance.governance.models import DaoLedger, DaoProposal, Proposal, ProposalQueueSlot
 from aqua_governance.governance.tests._factories import make_general_proposal
+
+
+def stored_tally(*fields, version=1):
+    # Byte image of the contract's V1 tally: version byte, then big-endian u128 fields.
+    return bytes([version]) + b''.join(value.to_bytes(16, 'big') for value in fields)
+
+
+def tally_ledger_operations(contract, proposal_id, stored):
+    # One successful transaction whose only change creates the persistent ProposalTally entry.
+    entry = xdr.LedgerEntry(
+        last_modified_ledger_seq=xdr.Uint32(10),
+        data=xdr.LedgerEntryData(
+            type=xdr.LedgerEntryType.CONTRACT_DATA,
+            contract_data=xdr.ContractDataEntry(
+                ext=xdr.ExtensionPoint(0),
+                contract=Address(contract).to_xdr_sc_address(),
+                key=scval.to_vec([scval.to_symbol('ProposalTally'), scval.to_uint32(proposal_id)]),
+                durability=xdr.ContractDataDurability.PERSISTENT,
+                val=scval.to_bytes(stored),
+            ),
+        ),
+        ext=xdr.LedgerEntryExt(0),
+    )
+    no_changes = xdr.LedgerEntryChanges([])
+    tx = xdr.TransactionResultMetaV1(
+        ext=xdr.ExtensionPoint(0),
+        result=xdr.TransactionResultPair(
+            transaction_hash=xdr.Hash(bytes([7]) * 32),
+            result=xdr.TransactionResult(
+                fee_charged=xdr.Int64(100),
+                result=xdr.TransactionResultResult(code=xdr.TransactionResultCode.txSUCCESS, results=[]),
+                ext=xdr.TransactionResultExt(0),
+            ),
+        ),
+        fee_processing=no_changes,
+        tx_apply_processing=xdr.TransactionMeta(4, v4=xdr.TransactionMetaV4(
+            ext=xdr.ExtensionPoint(0),
+            tx_changes_before=no_changes,
+            operations=[xdr.OperationMetaV2(
+                ext=xdr.ExtensionPoint(0),
+                changes=xdr.LedgerEntryChanges([xdr.LedgerEntryChange(
+                    type=xdr.LedgerEntryChangeType.LEDGER_ENTRY_CREATED, created=entry,
+                )]),
+                events=[],
+            )],
+            tx_changes_after=no_changes,
+            soroban_meta=None,
+            events=[],
+            diagnostic_events=[],
+        )),
+        post_tx_apply_fee_processing=no_changes,
+    )
+    meta = SimpleNamespace(tx_processing=[xdr.TransactionResultMetaV1.from_xdr(tx.to_xdr())])
+    return list(operations(meta, contract))
 
 
 class ShadowGovernanceTests(TestCase):
@@ -104,7 +158,7 @@ class ShadowGovernanceTests(TestCase):
 
     @override_settings(DAO_VOTING_ENABLED=False)
     def test_shadow_tally_does_not_replace_classic_results(self):
-        tally = {'votes_for': 20, 'votes_against': 3, 'votes_abstain': 2, 'added_supply': 5}
+        tally = decode_tally(stored_tally(20, 3, 2, 5))
         before = self.p.vote_for_result
         project(Operation('a' * 64, [('ProposalTally', 10, tally)], []), 10, 1000)
         self.p.refresh_from_db()
@@ -113,6 +167,33 @@ class ShadowGovernanceTests(TestCase):
         self.assertEqual(self.dao.shadow_fields['vote_for_result'], '0.0000020')
         detail = self.client.get('/api/proposal/{0}/'.format(self.p.pk)).json()
         self.assertNotIn('dao', detail)
+
+    @override_settings(DAO_VOTING_ENABLED=True)
+    def test_stored_tally_entry_projects_through_ledger_decoder(self):
+        contract = StrKey.encode_contract(bytes([5]) * 32)
+        added = 2 ** 64 + 9
+        operation, = tally_ledger_operations(contract, 10, stored_tally(20, 3, 2, added))
+        self.assertEqual(operation.changes, [('ProposalTally', 10, {
+            'votes_for': 20, 'votes_against': 3, 'votes_abstain': 2, 'added_supply': added,
+        })])
+        self.dao.epoch_supply = 100
+        self.dao.save(update_fields=['epoch_supply'])
+        project(operation, 10, 1000)
+        self.dao.refresh_from_db()
+        self.assertEqual(self.dao.added_supply, added)
+        self.p.refresh_from_db()
+        self.assertEqual(
+            (self.p.vote_for_result, self.p.vote_against_result, self.p.vote_abstain_result),
+            (tokens(20), tokens(3), tokens(2)),
+        )
+        self.assertEqual(self.p.ice_circulating_supply, tokens(100 + added))
+
+    def test_tally_entry_with_wrong_length_or_version_is_rejected(self):
+        contract = StrKey.encode_contract(bytes([5]) * 32)
+        for stored in (stored_tally(20, 3, 2, 5, version=2), stored_tally(20, 3, 2, 5)[:-1],
+                       stored_tally(20, 3, 2, 5) + b'\x00'):
+            with self.subTest(stored=stored.hex()), self.assertRaisesRegex(ValueError, 'ProposalTally'):
+                tally_ledger_operations(contract, 10, stored)
 
     @override_settings(DAO_VOTING_ENABLED=True)
     def test_cutover_requires_confirmed_paid_term_before_publishing_shadow(self):

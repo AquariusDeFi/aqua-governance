@@ -6,6 +6,21 @@ from dataclasses import dataclass
 from stellar_sdk import Address, StrKey, scval, xdr
 
 
+TALLY_VERSION = 1
+TALLY_FIELDS = ('votes_for', 'votes_against', 'votes_abstain', 'added_supply')
+TALLY_SIZE = 1 + 16 * len(TALLY_FIELDS)
+
+
+def decode_tally(value):
+    """Decode a stored ProposalTally: a version byte, then each field as a big-endian u128."""
+    if not isinstance(value, bytes) or len(value) != TALLY_SIZE or value[0] != TALLY_VERSION:
+        raise ValueError('Unsupported ProposalTally record.')
+    return {
+        name: int.from_bytes(value[1 + 16 * i:17 + 16 * i], 'big')
+        for i, name in enumerate(TALLY_FIELDS)
+    }
+
+
 @dataclass
 class Operation:
     transaction_hash: str
@@ -40,7 +55,10 @@ def operations(meta, contract):
                     continue
                 key = scval.to_native(data.key)
                 if isinstance(key, list) and key[0] in ('Proposal', 'ProposalTally', 'ProposalActions'):
-                    changes.append((key[0], key[1], scval.to_native(data.val)))
+                    value = scval.to_native(data.val)
+                    if key[0] == 'ProposalTally':
+                        value = decode_tally(value)
+                    changes.append((key[0], key[1], value))
             for event in op.events:
                 if (
                     event.type == xdr.ContractEventType.CONTRACT
