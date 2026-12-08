@@ -117,8 +117,8 @@ def _reject_hash_already_seen(value, *, other_column):
 def _is_open_for_staging(proposal) -> bool:
     """Whether a staging write may change ``proposal``, read under its row lock.
 
-    The same conditions the view applies when it selects the proposal, re-checked because a
-    promotion can commit between that read and the write.
+    The same conditions the view applies when it selects the proposal, applied to the
+    locked row.
     """
     return proposal.proposal_status == Proposal.DISCUSSION and not proposal.draft and not proposal.hide
 

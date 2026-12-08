@@ -24,8 +24,8 @@ class CustomQuillWidget(QuillWidget):
             attrs['value'] = value
             html = value.html if hasattr(value, 'html') else ''
         final_attrs = self.build_attrs(self.attrs, attrs)
-        # The template hands the config and the text to the editor through json_script
-        # elements, which escape markup, so a stored text is read as data only.
+        # The template puts the config and the text into json_script elements, and the
+        # editor reads them with JSON.parse.
         return mark_safe(renderer.render('admin/widgets/quill_text_widget.html', { # NOQA S703
             'final_attrs': flatatt(final_attrs),
             'id': final_attrs['id'],

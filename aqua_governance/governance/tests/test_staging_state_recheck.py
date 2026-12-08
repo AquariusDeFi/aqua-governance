@@ -1,9 +1,8 @@
-"""Staging an update or a submit re-reads the proposal under its row lock.
+"""Staging an update or a submit writes only to a proposal that is still open for staging.
 
-The view selects the proposal before the request body is validated; a promotion can commit
-in between.  These tests commit that promotion at the last point before the staging write
-(the declared-owner check, which runs after validation) and check that the write then
-leaves the proposal as the promotion left it.
+The proposal is read again under its row lock.  Each test commits a promotion from inside
+the declared-owner check and checks that the staging request then answers 404 and leaves
+the proposal as the promotion left it.
 """
 from datetime import timedelta
 from unittest.mock import patch
