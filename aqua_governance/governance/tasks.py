@@ -478,6 +478,9 @@ def task_retry_failed_onchain_executions():
             Proposal.ONCHAIN_EXECUTION_FAILED,
             Proposal.ONCHAIN_EXECUTION_PENDING,
         ],
+        # A proposal is VOTED and PENDING before its final snapshot runs; finalizing then would
+        # decide on weights that are not frozen yet.
+        votes_frozen_at__isnull=False,
     ).order_by('-id')
 
     for proposal in proposals:

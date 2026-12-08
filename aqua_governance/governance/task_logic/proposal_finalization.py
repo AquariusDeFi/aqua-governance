@@ -24,10 +24,11 @@ def _sum_votes_for_proposal(proposal: Proposal, vote_choice: str) -> Decimal:
 
     For VOTED proposals, ``voted_amount`` is preferred.  When ``voted_amount``
     is ``None`` (which happens for rows that were first indexed after the
-    voting window closed, e.g. during a periodic reindex without freezing),
-    the current ``amount`` is used as a fallback.  This covers legacy /
-    late-discovered rows that missed the freeze.  Non-freezing updates to rows
-    that already have a snapshot preserve the existing ``voted_amount``.
+    voting window closed, e.g. during a periodic reindex without freezing, and
+    for balances closed between the deadline and the freeze), the current
+    ``amount`` is used as a fallback.  A balance seen closed before the
+    deadline has ``voted_amount`` 0 and adds nothing.  Non-freezing updates to
+    rows that already have a snapshot preserve the existing ``voted_amount``.
     """
     supported_vote_assets = [settings.GOVERNANCE_ICE_ASSET_CODE, settings.GDICE_ASSET_CODE]
     votes = eligible_votes(proposal.logvote_set.all())
@@ -136,6 +137,10 @@ def _execute_onchain_action_if_needed(proposal: Proposal, has_fresh_ice_supply: 
             return
 
         if proposal.proposal_status != Proposal.VOTED:
+            return
+
+        # Until the final snapshot has frozen the weights, these results are provisional.
+        if proposal.votes_frozen_at is None:
             return
 
         if proposal.onchain_execution_status == Proposal.ONCHAIN_EXECUTION_SUCCESS:

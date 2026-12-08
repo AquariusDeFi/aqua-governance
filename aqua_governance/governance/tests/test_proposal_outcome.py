@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
 from aqua_governance.governance.models import AssetToken, Proposal
 from aqua_governance.governance.proposal_outcome import (
@@ -150,6 +151,7 @@ class FinalizationGateTests(TestCase):
             vote_against_result=Decimal('1'),
             vote_abstain_result=Decimal('0.1'),
             separate_side_quorum=separate_side_quorum,
+            votes_frozen_at=timezone.now(),
         )
         return proposal
 

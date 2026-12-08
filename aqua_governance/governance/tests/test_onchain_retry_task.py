@@ -27,6 +27,7 @@ class OnchainRetryTaskTests(TestCase):
             proposal_status=Proposal.VOTED,
             proposal_type=Proposal.PROPOSAL_TYPE_ADD_ASSET,
             onchain_execution_status=Proposal.ONCHAIN_EXECUTION_FAILED,
+            votes_frozen_at=timezone.now(),
         )
 
         with patch(
@@ -46,6 +47,7 @@ class OnchainRetryTaskTests(TestCase):
             proposal_status=Proposal.VOTED,
             proposal_type=Proposal.PROPOSAL_TYPE_ADD_ASSET,
             onchain_execution_status=Proposal.ONCHAIN_EXECUTION_PENDING,
+            votes_frozen_at=timezone.now(),
         )
 
         with patch(
@@ -90,6 +92,7 @@ class OnchainRetryTaskTests(TestCase):
             proposal_status=Proposal.VOTED,
             proposal_type=Proposal.PROPOSAL_TYPE_ADD_ASSET,
             onchain_execution_status=Proposal.ONCHAIN_EXECUTION_FAILED,
+            votes_frozen_at=timezone.now(),
         )
 
         with patch(

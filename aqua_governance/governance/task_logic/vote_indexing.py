@@ -106,6 +106,14 @@ def update_proposal_votes_snapshot(
             update_fields.append('voted_amount')
         LogVote.objects.bulk_update(update_log_vote, update_fields)
 
+        if freezing_amount:
+            Proposal.objects.filter(pk=proposal.pk).update(votes_frozen_at=timezone.now())
+        elif proposal.end_at is not None and timezone.now() < proposal.end_at:
+            # Weights are frozen only at the deadline. Before it, a vote whose balance is already
+            # gone weighs nothing, and a live vote has no frozen weight yet.
+            all_votes.filter(claimed=True).exclude(voted_amount=0).update(voted_amount=0)
+            all_votes.filter(claimed=False, voted_amount__isnull=False).update(voted_amount=None)
+
 
 def _build_request_builders(proposal: Proposal, horizon_server: Server):
     request_builders = (
