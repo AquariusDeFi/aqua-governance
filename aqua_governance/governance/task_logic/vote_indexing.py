@@ -20,7 +20,7 @@ from aqua_governance.governance.parser import generate_vote_key, is_supported_vo
 from aqua_governance.governance.task_logic.unlock_rules import (
     extract_abs_before_values,
     get_expected_unlock_timestamp,
-    has_valid_unlock_date,
+    is_valid_vote_balance,
 )
 from aqua_governance.utils.requests import load_all_records
 
@@ -134,19 +134,39 @@ def _build_raw_vote_groups(
     expected_unlock_timestamp: int,
 ) -> dict[str, list[tuple[str, dict[str, Any]]]]:
     raw_vote_groups: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    choice_issuers = {
+        LogVote.VOTE_FOR: proposal.vote_for_issuer,
+        LogVote.VOTE_AGAINST: proposal.vote_against_issuer,
+        LogVote.VOTE_ABSTAIN: proposal.abstain_issuer,
+    }
+    all_choice_issuers = {issuer for issuer in choice_issuers.values() if issuer}
+    # A balance becomes at most one vote: a second LogVote for it would break the
+    # (hide, claimable_balance_id) uniqueness and roll back the whole snapshot.
+    seen_balance_ids: set[str] = set()
 
     for request_builder, vote_choice in request_builders:
         for claimable_balance in load_all_records(request_builder):
             if not is_supported_vote_asset(claimable_balance['asset']):
                 continue
-            if not has_valid_unlock_date(claimable_balance, expected_unlock_timestamp):
+            if not is_valid_vote_balance(
+                claimable_balance,
+                choice_issuers[vote_choice],
+                all_choice_issuers,
+                expected_unlock_timestamp,
+            ):
                 logger.info(
-                    "Skip claimable claimable_balance %s for proposal %s due to invalid abs_before values: %s",
-                    claimable_balance.get("id"),
+                    'Skip claimable balance %s for proposal %s: claimants do not form a valid vote '
+                    '(abs_before values: %s)',
+                    claimable_balance.get('id'),
                     proposal.id,
                     extract_abs_before_values(claimable_balance),
                 )
                 continue
+            balance_id = claimable_balance.get('id')
+            if balance_id in seen_balance_ids:
+                logger.warning('Skip repeated claimable balance %s for proposal %s', balance_id, proposal.id)
+                continue
+            seen_balance_ids.add(balance_id)
             try:
                 vote_key = generate_vote_key(claimable_balance, proposal, vote_choice)
                 raw_vote_groups.setdefault(vote_key, []).append((vote_choice, claimable_balance))

@@ -117,7 +117,7 @@ class FullVotingLifecycleTests(TestCase):
             'claimants': [
                 {
                     'destination': vote_destination,
-                    'predicate': {},
+                    'predicate': {'not': {'unconditional': True}},
                 },
                 {
                     'destination': voter_account,
