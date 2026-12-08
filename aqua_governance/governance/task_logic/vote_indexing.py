@@ -32,6 +32,10 @@ GROUP_UPDATE_MELTING = "melting"
 GROUP_UPDATE_UNCHANGED = "unchanged"
 GROUP_UPDATE_AMBIGUOUS = "ambiguous"
 
+CLOSING_OPERATION_TYPES = ('claim_claimable_balance', 'clawback_claimable_balance')
+# Bounds the Horizon calls for one vote (three per move); the periodic snapshots keep each row on a recent balance.
+MAX_REPLACEMENT_HOPS = 20
+
 
 class IncompleteVoteSnapshot(RuntimeError):
     pass
@@ -115,12 +119,95 @@ def update_proposal_votes_snapshot(
         LogVote.objects.bulk_update(update_log_vote, update_fields)
 
         if freezing_amount:
+            _zero_votes_closed_by_deadline(proposal, all_votes, horizon_server)
             Proposal.objects.filter(pk=proposal.pk).update(votes_frozen_at=timezone.now())
         elif proposal.end_at is not None and timezone.now() < proposal.end_at:
             # Weights are frozen only at the deadline. Before it, a vote whose balance is already
             # gone weighs nothing, and a live vote has no frozen weight yet.
             all_votes.filter(claimed=True).exclude(voted_amount=0).update(voted_amount=0)
             all_votes.filter(claimed=False, voted_amount__isnull=False).update(voted_amount=None)
+
+
+def _zero_votes_closed_by_deadline(proposal: Proposal, all_votes, horizon_server: Server) -> None:
+    """At the final snapshot, a vote gone from the listing weighs 0 if it ended at or before ``end_at``.
+
+    Only rows without a weight yet are looked up. A row whose end Horizon does not show keeps
+    counting at its amount.
+    """
+    if proposal.end_at is None:
+        return
+    gone_votes = all_votes.filter(
+        claimed=True, voted_amount__isnull=True, created_at__lte=proposal.end_at,
+    ).values_list('id', 'claimable_balance_id')
+    ended_vote_ids = []
+    for vote_id, balance_id in gone_votes:
+        try:
+            if _vote_ended_by(horizon_server, balance_id, proposal.end_at, all_votes):
+                ended_vote_ids.append(vote_id)
+        except (BaseRequestError, RequestException, LookupError, TypeError, ValueError):
+            logger.warning(
+                'Proposal %s: closing time of vote balance %s is unknown; the vote keeps counting.',
+                proposal.id,
+                balance_id,
+                exc_info=True,
+            )
+    LogVote.objects.filter(id__in=ended_vote_ids).update(voted_amount=0)
+
+
+def _vote_ended_by(horizon_server: Server, balance_id: str, end_at, all_votes) -> bool:
+    """Whether the vote held in ``balance_id`` ended at or before ``end_at``.
+
+    A clawback followed in its transaction by a balance with the same claimants moves the vote
+    to that replacement: the vote then ends with the replacement, or is counted through the
+    replacement's own row. Raises ``LookupError`` when Horizon does not show how the vote ended.
+    """
+    for _ in range(MAX_REPLACEMENT_HOPS):
+        operations = _load_records(
+            horizon_server.operations().for_claimable_balance(balance_id).order(desc=False).limit(200),
+        )
+        closing = _single_record(operations, CLOSING_OPERATION_TYPES, balance_id)
+        replacement_id = None
+        if closing['type'] == 'clawback_claimable_balance':
+            create = _single_record(operations, ('create_claimable_balance',), balance_id)
+            replacement_id = _load_replacement_balance_id(horizon_server, closing, create['claimants'])
+            if replacement_id is not None and all_votes.filter(claimable_balance_id=replacement_id).exists():
+                return True
+        if date_parse(closing['created_at']) > end_at:
+            return False
+        if replacement_id is None:
+            return True
+        balance_id = replacement_id
+    raise LookupError(f'Vote of balance {balance_id} moved more than {MAX_REPLACEMENT_HOPS} times')
+
+
+def _load_replacement_balance_id(horizon_server: Server, clawback: dict, claimants: list) -> Optional[str]:
+    """The balance created right after ``clawback`` in its transaction for the same claimants, if any."""
+    operations = _load_records(
+        horizon_server.operations().for_transaction(clawback['transaction_hash']).order(desc=False).limit(200),
+    )
+    operation_ids = [str(operation.get('id')) for operation in operations]
+    following = operations[operation_ids.index(str(clawback['id'])) + 1:]
+    if not following or following[0].get('type') != 'create_claimable_balance':
+        return None
+    if _claimant_destinations(following[0]['claimants']) != _claimant_destinations(claimants):
+        return None
+    effects = _load_records(horizon_server.effects().for_operation(following[0]['id']).limit(200))
+    return _single_record(effects, ('claimable_balance_created',), following[0]['id'])['balance_id']
+
+
+def _load_records(request_builder) -> list[dict[str, Any]]:
+    return request_builder.call()['_embedded']['records']
+
+
+def _single_record(records: list[dict[str, Any]], record_types: tuple[str, ...], subject: str) -> dict[str, Any]:
+    found = [record for record in records if record.get('type') in record_types]
+    if len(found) != 1:
+        raise LookupError(f'{subject} has {len(found)} records of types {record_types}')
+    return found[0]
+
+
+def _claimant_destinations(claimants: list) -> set[str]:
+    return {claimant['destination'] for claimant in claimants}
 
 
 def _build_request_builders(proposal: Proposal, horizon_server: Server):
