@@ -13,6 +13,7 @@ from aqua_governance.governance.parser import generate_vote_key
 from aqua_governance.governance.task_logic.proposal_finalization import _sum_votes_for_proposal
 from aqua_governance.governance.task_logic.unlock_rules import get_expected_unlock_timestamp
 from aqua_governance.governance.task_logic.vote_indexing import update_proposal_votes_snapshot
+from aqua_governance.governance.tasks import _finish_due_voting_proposals
 from aqua_governance.governance.tests._factories import DEFAULT_PROPOSED_BY, make_general_proposal
 
 
@@ -308,3 +309,21 @@ class VotesClosedBeforeFreezeTests(TestCase):
         self.freeze(self.end + timedelta(days=2))
 
         self.assertEqual(self.weight(vote), Decimal('0'))
+
+    def test_reopened_proposal_gets_a_new_final_snapshot(self):
+        self.vote('a')
+        self.freeze(self.end + timedelta(minutes=1), [self.raw_vote('a', '100')])
+
+        second_end = self.end + timedelta(days=7)
+        Proposal.objects.filter(pk=self.proposal.pk).update(proposal_status=Proposal.VOTING, end_at=second_end)
+        self.proposal.refresh_from_db()
+        self.create_operation('b', '500', second_end - timedelta(minutes=3))
+
+        with patch('aqua_governance.governance.tasks.task_update_proposal_results.delay') as queue_final_snapshot:
+            _finish_due_voting_proposals(second_end + timedelta(minutes=1))
+        queue_final_snapshot.assert_called_once_with(self.proposal.pk, True)
+
+        self.freeze(second_end + timedelta(minutes=1), [self.raw_vote('b', '500')])
+
+        new_vote = LogVote.objects.get(claimable_balance_id='b')
+        self.assertEqual(new_vote.voted_amount, Decimal('500'))

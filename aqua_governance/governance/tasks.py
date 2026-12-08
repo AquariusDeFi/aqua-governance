@@ -84,7 +84,9 @@ def _finish_due_voting_proposals(now) -> None:
     )
     for proposal in proposals:
         proposal.proposal_status = Proposal.VOTED
-        proposal.save(update_fields=['proposal_status'])
+        # A proposal closed again after being re-opened needs a new final snapshot.
+        proposal.votes_frozen_at = None
+        proposal.save(update_fields=['proposal_status', 'votes_frozen_at'])
         sync_proposal_queue_slot(proposal)
         task_update_proposal_results.delay(proposal.id, True)
 

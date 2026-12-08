@@ -301,7 +301,7 @@ Phase 4 — Bulk DB operations:
 | hide | BooleanField | Soft delete (excluded from all public endpoints) |
 | draft | BooleanField | True until creation payment verified |
 | is_simple_proposal | BooleanField | Reserved for future custom voting options. Read-only in the admin; the quorum and outcome logic (`proposal_outcome.py`) does not consult it |
-| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision (and logs a WARNING), and `task_retry_failed_onchain_executions` does not finalize the proposal but queues its final snapshot again once `end_at` is 15 minutes past. A final snapshot of a proposal that already has it leaves the votes unchanged and only recomputes the final tally from them. Migration 0034 sets it to `end_at` on every proposal that was VOTED when it ran |
+| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision (and logs a WARNING), and `task_retry_failed_onchain_executions` does not finalize the proposal but queues its final snapshot again once `end_at` is 15 minutes past. Closing a proposal (VOTING → VOTED) clears it, so a re-opened proposal gets a new final snapshot. A final snapshot of a proposal that already has it leaves the votes unchanged and only recomputes the final tally from them. Migration 0034 sets it to `end_at` on every proposal that was VOTED when it ran |
 | discord_channel_url/name | URL/CharField | Discussion channel metadata |
 | discord_username | CharField(64) | Submitter's Discord handle |
 
