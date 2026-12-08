@@ -301,7 +301,7 @@ Phase 4 — Bulk DB operations:
 | hide | BooleanField | Soft delete (excluded from all public endpoints) |
 | draft | BooleanField | True until creation payment verified |
 | is_simple_proposal | BooleanField | Reserved for future custom voting options. Read-only in the admin; the quorum and outcome logic (`proposal_outcome.py`) does not consult it |
-| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision and `task_retry_failed_onchain_executions` skips the proposal. Migration 0034 sets it to `end_at` on every proposal that was VOTED when it ran |
+| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision (and logs a WARNING), and `task_retry_failed_onchain_executions` does not finalize the proposal but queues its final snapshot again once `end_at` is 15 minutes past, for up to a day. Closing a proposal (VOTING → VOTED) clears it, so a re-opened proposal gets a new final snapshot. A final snapshot of a proposal that already has it leaves the votes unchanged and only recomputes the final tally from them. Migration 0034 sets it to `end_at` on every proposal that was VOTED when it ran |
 | discord_channel_url/name | URL/CharField | Discussion channel metadata |
 | discord_username | CharField(64) | Submitter's Discord handle |
 
@@ -338,7 +338,7 @@ by hand. It must be the **last** lock a transaction takes.
 | group_index | IntegerField | Position in sorted CB group (0 = largest amount) |
 | amount | DecimalField(20,7) | Current CB amount |
 | original_amount | DecimalField(20,7) | Amount when CB was first created |
-| voted_amount | DecimalField(20,7) | Frozen at voting end (`freezing_amount=True`). 0 for a vote whose balance was gone before `end_at` (set by the snapshots that run before the deadline); NULL with `claimed=True` after the deadline means the balance closed after `end_at` and counts at `amount` |
+| voted_amount | DecimalField(20,7) | Frozen at voting end (`freezing_amount=True`). 0 for a vote whose balance was gone by `end_at` (set by the snapshots that run before the deadline, and by the final snapshot from the Horizon operation that closed the balance, following clawback re-creations); NULL with `claimed=True` after the deadline means the balance closed after `end_at`, or its closing time could not be read and the row was left unchanged; finalization then uses `amount` |
 | claimed | BooleanField | CB claimed back by voter; excluded from active counts |
 | hide | BooleanField | Soft exclusion (spam / invalid / duplicate) |
 | transaction_link | URLField | Horizon transactions URL for this CB |
@@ -373,7 +373,7 @@ Defined in `aqua_governance/taskapp/__init__.py`.
 | `task_check_pending_proposal_payments` | Every 1 min | The payment sweep: `check_transaction()` for every non-hidden row with a pending action |
 | `task_check_expired_proposals` | Every 24h | Marks DISCUSSION → EXPIRED after 30 days inactive |
 | `task_poll_submitted_onchain_executions` | Every 1 min | Polls Soroban for submitted asset-registry executions |
-| `task_retry_failed_onchain_executions` | Every 10 min | Re-attempts FAILED/PENDING on-chain executions of proposals whose votes are frozen (`votes_frozen_at`) |
+| `task_retry_failed_onchain_executions` | Every 10 min | Re-attempts FAILED/PENDING on-chain executions of proposals whose votes are frozen (`votes_frozen_at`); queues the final snapshot again for a non-hidden, non-draft VOTED proposal still not frozen 15 min after `end_at`, up to a day after it; logs an ERROR for older ones |
 
 `task_update_votes` requires an explicit proposal ID for indexing. Completed
 proposals are not periodically re-indexed; legacy queued calls without an ID

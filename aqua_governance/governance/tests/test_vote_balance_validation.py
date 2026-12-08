@@ -245,3 +245,21 @@ class VoteSnapshotSkipsInvalidBalancesTests(VoteBalanceTestMixin, TestCase):
         self.snapshot([aqua_vote, ice_vote, delegated_vote], [])
 
         self.assertEqual(self.indexed(), {'ice': LogVote.VOTE_FOR, 'gdice': LogVote.VOTE_FOR})
+
+    def test_rejected_ice_balance_is_logged_as_warning(self):
+        rejected = self.balance(
+            'rejected-ice', self.proposal.vote_for_issuer, voter=TERTIARY_ACCOUNT,
+            extra_claimants=[{'destination': SECONDARY_ACCOUNT, 'predicate': {'unconditional': True}}],
+        )
+        foreign = self.balance(
+            'foreign-asset', self.proposal.vote_for_issuer, voter=SECONDARY_ACCOUNT, asset=AQUA,
+            extra_claimants=[{'destination': TERTIARY_ACCOUNT, 'predicate': {'unconditional': True}}],
+        )
+
+        with self.assertLogs(level='INFO') as logs:
+            self.snapshot([rejected, foreign], [])
+
+        rejected_records = [record for record in logs.records if 'rejected-ice' in record.getMessage()]
+        self.assertEqual([record.levelname for record in rejected_records], ['WARNING'])
+        self.assertFalse(any('foreign-asset' in record.getMessage() for record in logs.records))
+        self.assertEqual(self.indexed(), {})

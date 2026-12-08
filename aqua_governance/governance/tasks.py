@@ -27,6 +27,11 @@ from aqua_governance.taskapp import app as celery_app
 
 logger = logging.getLogger(__name__)
 
+# Longer than a final snapshot takes, including its own retries (three, three minutes apart).
+LOST_FINAL_SNAPSHOT_DELAY = timedelta(minutes=15)
+# A final snapshot still missing after a day is left to an operator.
+LOST_FINAL_SNAPSHOT_RETRY_WINDOW = timedelta(hours=24)
+
 
 def _start_due_scheduled_proposals(now) -> int:
     started_count = 0
@@ -81,7 +86,9 @@ def _finish_due_voting_proposals(now) -> None:
     )
     for proposal in proposals:
         proposal.proposal_status = Proposal.VOTED
-        proposal.save(update_fields=['proposal_status'])
+        # A proposal closed again after being re-opened needs a new final snapshot.
+        proposal.votes_frozen_at = None
+        proposal.save(update_fields=['proposal_status', 'votes_frozen_at'])
         sync_proposal_queue_slot(proposal)
         task_update_proposal_results.delay(proposal.id, True)
 
@@ -467,9 +474,28 @@ def task_poll_submitted_onchain_executions():
             )
 
 
+def _requeue_lost_final_snapshots(now) -> None:
+    unfrozen = Proposal.objects.filter(
+        hide=False,
+        draft=False,
+        proposal_status=Proposal.VOTED,
+        votes_frozen_at__isnull=True,
+        end_at__lte=now - LOST_FINAL_SNAPSHOT_DELAY,
+    )
+    stale_ids = list(
+        unfrozen.filter(end_at__lt=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW).order_by('id').values_list('id', flat=True),
+    )
+    if stale_ids:
+        logger.error('Proposals %s have no final vote snapshot a day after their end; not queued again.', stale_ids)
+    for proposal_id in unfrozen.filter(end_at__gte=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW).values_list('id', flat=True):
+        logger.warning('Proposal %s has no final vote snapshot; queue it again.', proposal_id)
+        task_update_proposal_results.delay(proposal_id, True)
+
+
 @celery_app.task(ignore_result=True)
 def task_retry_failed_onchain_executions():
     _mark_stale_in_progress_onchain_executions_for_review()
+    _requeue_lost_final_snapshots(timezone.now())
 
     proposals = Proposal.objects.filter(
         proposal_status=Proposal.VOTED,
