@@ -1,6 +1,7 @@
 import logging
 import sys
 from decimal import Decimal
+from time import monotonic
 from typing import Any, Optional
 
 from django.conf import settings
@@ -33,8 +34,10 @@ GROUP_UPDATE_UNCHANGED = "unchanged"
 GROUP_UPDATE_AMBIGUOUS = "ambiguous"
 
 CLOSING_OPERATION_TYPES = ('claim_claimable_balance', 'clawback_claimable_balance')
-# Bounds the Horizon calls for one vote (three per move); the periodic snapshots keep each row on a recent balance.
+# Upper bound on the replacement steps followed for one vote.
 MAX_REPLACEMENT_HOPS = 20
+# Keeps the final snapshot, listing included, well inside a one-minute task time limit.
+CLOSING_LOOKUP_BUDGET_SECONDS = 20
 
 
 class IncompleteVoteSnapshot(RuntimeError):
@@ -131,22 +134,35 @@ def update_proposal_votes_snapshot(
 def _zero_votes_closed_by_deadline(proposal: Proposal, all_votes, horizon_server: Server) -> None:
     """At the final snapshot, a vote gone from the listing weighs 0 if it ended at or before ``end_at``.
 
-    Only rows without a weight yet are looked up. A row whose end Horizon does not show keeps
-    counting at its amount.
+    Only rows without a weight yet are looked up. Rows whose closing time cannot be read, and rows
+    left when the lookup budget is used up, are left unchanged.
     """
     if proposal.end_at is None:
         return
-    gone_votes = all_votes.filter(
-        claimed=True, voted_amount__isnull=True, created_at__lte=proposal.end_at,
-    ).values_list('id', 'claimable_balance_id')
+    gone_votes = list(
+        all_votes.filter(
+            claimed=True, voted_amount__isnull=True, created_at__lte=proposal.end_at,
+        ).order_by('id').values_list('id', 'claimable_balance_id'),
+    )
+    budget_ends_at = monotonic() + CLOSING_LOOKUP_BUDGET_SECONDS
     ended_vote_ids = []
-    for vote_id, balance_id in gone_votes:
+    for index, (vote_id, balance_id) in enumerate(gone_votes):
+        if monotonic() >= budget_ends_at:
+            logger.warning(
+                'Proposal %s: closing-time lookups used their %s s budget; %s rows left unchanged.',
+                proposal.id,
+                CLOSING_LOOKUP_BUDGET_SECONDS,
+                len(gone_votes) - index,
+            )
+            break
         try:
             if _vote_ended_by(horizon_server, balance_id, proposal.end_at, all_votes):
                 ended_vote_ids.append(vote_id)
-        except (BaseRequestError, RequestException, LookupError, TypeError, ValueError):
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:  # noqa: B902
             logger.warning(
-                'Proposal %s: closing time of vote balance %s is unknown; the vote keeps counting.',
+                'Proposal %s: closing time of vote balance %s is unknown; the row is left unchanged.',
                 proposal.id,
                 balance_id,
                 exc_info=True,

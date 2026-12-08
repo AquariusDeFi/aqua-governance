@@ -6,6 +6,7 @@ from django.conf import settings
 from django.test import TestCase
 from django.utils import timezone
 
+from celery.exceptions import SoftTimeLimitExceeded
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from aqua_governance.governance.models import LogVote, Proposal
@@ -309,6 +310,42 @@ class VotesClosedBeforeFreezeTests(TestCase):
         self.freeze(self.end + timedelta(days=2))
 
         self.assertEqual(self.weight(vote), Decimal('0'))
+
+    def test_unexpected_lookup_error_leaves_the_row_unchanged(self):
+        odd = self.vote('odd-record')
+        self.horizon.balance_operations['odd-record'] = ['not-an-operation-record']
+        closed = self.vote('closed-in-time', '50')
+        self.clawback('closed-in-time', self.end - timedelta(minutes=3))
+
+        with self.assertLogs(level='WARNING') as logs:
+            self.freeze(self.end + timedelta(minutes=1))
+
+        self.assertIsNone(self.weight(odd))
+        self.assertEqual(self.weight(closed), Decimal('0'))
+        self.assertTrue(any('odd-record' in message for message in logs.output), logs.output)
+
+    def test_soft_time_limit_in_a_lookup_stops_the_snapshot(self):
+        vote = self.vote('a')
+        self.horizon.balance_operations['a'] = SoftTimeLimitExceeded()
+
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self.freeze(self.end + timedelta(minutes=1))
+
+        self.proposal.refresh_from_db()
+        self.assertIsNone(self.proposal.votes_frozen_at)
+        self.assertIsNone(self.weight(vote))
+
+    def test_lookups_stop_when_their_time_budget_is_used(self):
+        votes = [self.vote(balance_id) for balance_id in ('first', 'second', 'third')]
+        for vote in votes:
+            self.clawback(vote.claimable_balance_id, self.end - timedelta(minutes=3))
+
+        with patch(f'{INDEXING}.monotonic', side_effect=[0, 0, 5, 25]), self.assertLogs(level='WARNING') as logs:
+            self.freeze(self.end + timedelta(minutes=1))
+
+        self.assertEqual([self.weight(vote) for vote in votes], [Decimal('0'), Decimal('0'), None])
+        self.assertEqual(self.horizon.balance_calls, ['first', 'second'])
+        self.assertTrue(any('1 rows' in message for message in logs.output), logs.output)
 
     def test_reopened_proposal_gets_a_new_final_snapshot(self):
         self.vote('a')

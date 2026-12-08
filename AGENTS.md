@@ -338,7 +338,7 @@ by hand. It must be the **last** lock a transaction takes.
 | group_index | IntegerField | Position in sorted CB group (0 = largest amount) |
 | amount | DecimalField(20,7) | Current CB amount |
 | original_amount | DecimalField(20,7) | Amount when CB was first created |
-| voted_amount | DecimalField(20,7) | Frozen at voting end (`freezing_amount=True`). 0 for a vote whose balance was gone by `end_at` (set by the snapshots that run before the deadline, and by the final snapshot from the Horizon operation that closed the balance, following clawback re-creations); NULL with `claimed=True` after the deadline means the balance closed after `end_at`, or Horizon did not show when it closed, and counts at `amount` |
+| voted_amount | DecimalField(20,7) | Frozen at voting end (`freezing_amount=True`). 0 for a vote whose balance was gone by `end_at` (set by the snapshots that run before the deadline, and by the final snapshot from the Horizon operation that closed the balance, following clawback re-creations); NULL with `claimed=True` after the deadline means the balance closed after `end_at`, or its closing time could not be read and the row was left unchanged; finalization then uses `amount` |
 | claimed | BooleanField | CB claimed back by voter; excluded from active counts |
 | hide | BooleanField | Soft exclusion (spam / invalid / duplicate) |
 | transaction_link | URLField | Horizon transactions URL for this CB |
