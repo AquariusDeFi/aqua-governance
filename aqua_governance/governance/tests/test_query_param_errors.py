@@ -1,4 +1,4 @@
-"""Malformed list parameters and over-long fields are answered with 400 or ignored, never 500."""
+"""Malformed query parameters and over-long fields get a 400; unknown ordering names are ignored."""
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -17,6 +17,7 @@ from aqua_governance.governance.tests._factories import (
 
 
 INSPECT_ENVELOPE = 'aqua_governance.governance.serializers_v2.inspect_envelope'
+VALIDATE_ASSET_PAYLOAD = 'aqua_governance.governance.serializers_v2.validate_asset_payload'
 NUL = 'G\x00A'
 
 
@@ -34,10 +35,11 @@ class QueryParamErrorTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn('proposal_id', response.json())
 
-    def test_a_null_character_in_a_list_parameter_is_a_400(self):
-        make_general_proposal()
+    def test_a_null_character_in_a_query_parameter_is_a_400(self):
+        proposal = make_general_proposal()
         for url, name in (
             ('/api/proposal/', 'owner_public_key'),
+            ('/api/proposal/{0}/'.format(proposal.id), 'owner_public_key'),
             ('/api/proposal/', 'vote_owner_public_key'),
             ('/api/proposal/', 'proposal_type'),
             ('/api/proposals/', 'proposal_type'),
@@ -81,7 +83,33 @@ class QueryParamErrorTests(TestCase):
         self.assertFalse(Proposal.objects.filter(transaction_hash=distinct_hash(5000)).exists())
 
     def test_an_asset_proposal_discord_username_longer_than_the_column_is_a_400(self):
-        response = self.client.post('/api/asset-proposal/', {'discord_username': 'u' * 65}, format='json')
+        payload = {
+            'proposed_by': DEFAULT_PROPOSED_BY,
+            'title': 'Long handle asset',
+            'text': '<p>Text</p>',
+            'transaction_hash': distinct_hash(5010),
+            'envelope_xdr': 'create-xdr',
+            'discord_username': 'u' * 65,
+            'proposal_type': Proposal.PROPOSAL_TYPE_ADD_ASSET,
+            'asset_code': 'AQUA',
+            'asset_issuer': 'GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA',
+            'asset_issuer_information': 'info',
+            'asset_token_description': 'desc',
+            'asset_holder_distribution': 'dist',
+            'asset_liquidity': 'liq',
+            'asset_trading_volume': 'vol',
+            'asset_audit_info': 'audit',
+            'asset_stellar_flags': 'flags',
+            'asset_related_projects': 'projects',
+            'asset_community_references': 'refs',
+            'asset_aquarius_traction': 'traction',
+            'asset_issuer_commitments': 'commitments',
+        }
+        with patch(INSPECT_ENVELOPE, return_value=Proposal.FINE), patch(
+            VALIDATE_ASSET_PAYLOAD, return_value=['CBMOCK'],
+        ):
+            response = self.client.post('/api/asset-proposal/', payload, format='json')
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn('discord_username', response.json())
+        self.assertEqual(list(response.json()), ['discord_username'])
+        self.assertFalse(Proposal.objects.filter(transaction_hash=distinct_hash(5010)).exists())

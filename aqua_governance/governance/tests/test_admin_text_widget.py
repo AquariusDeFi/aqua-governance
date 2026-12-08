@@ -24,6 +24,12 @@ def _json_element(output, element_id):
     return None if match is None else json.loads(match.group(1))
 
 
+def _json_elements_read_by_the_editor(output):
+    """The parsed content of each JSON element the editor script reads, by element id."""
+    element_ids = re.findall(r"getElementById\('([^']+)'\)\.textContent", output)
+    return {element_id: _json_element(output, element_id) for element_id in element_ids}
+
+
 class AdminTextWidgetTests(SimpleTestCase):
     def test_the_template_keeps_the_text_inside_one_json_script_element(self):
         output = render_to_string('admin/widgets/quill_text_widget.html', {
@@ -41,12 +47,11 @@ class AdminTextWidgetTests(SimpleTestCase):
         self.assertEqual(_json_element(output, 'quill-html-id_text'), SCRIPT_CLOSING_TEXT)
 
     def test_the_editor_reads_the_text_and_the_config_from_the_json_elements(self):
-        output = CustomQuillWidget().render('text', _quill('<p>plain</p>'), attrs={'id': 'id_text'})
+        widget = CustomQuillWidget()
+        output = widget.render('text', _quill('<p>plain</p>'), attrs={'id': 'id_text'})
 
-        self.assertIn("document.getElementById('quill-html-id_text').textContent", output)
-        self.assertIn("document.getElementById('quill-config-id_text').textContent", output)
-        self.assertEqual(_json_element(output, 'quill-html-id_text'), '<p>plain</p>')
-        self.assertEqual(_json_element(output, 'quill-config-id_text')['theme'], 'snow')
+        read = _json_elements_read_by_the_editor(output)
+        self.assertCountEqual(read.values(), ['<p>plain</p>', widget.config])
 
 
 class AdminProposalFormTextTests(TestCase):
