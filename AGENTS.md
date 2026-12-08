@@ -380,7 +380,7 @@ Defined in `aqua_governance/taskapp/__init__.py`.
 | `task_check_pending_proposal_payments` | Every 1 min | The payment sweep: `check_transaction()` for every non-hidden row with a pending action |
 | `task_check_expired_proposals` | Every 24h | Marks DISCUSSION → EXPIRED after 30 days inactive |
 | `task_poll_submitted_onchain_executions` | Every 1 min | Polls Soroban for submitted asset-registry executions |
-| `task_retry_failed_onchain_executions` | Every 10 min | Re-attempts FAILED/PENDING on-chain executions of proposals whose votes are frozen (`votes_frozen_at`); queues the final snapshot again for a non-hidden, non-draft VOTED proposal still not frozen 15 min after `end_at`, up to a day after it; logs an ERROR for older ones |
+| `task_retry_failed_onchain_executions` | Every 10 min | Re-attempts FAILED/PENDING on-chain executions of proposals whose votes are frozen (`votes_frozen_at`); queues the final snapshot again for a non-hidden, non-draft VOTED proposal still not frozen 15 min after `end_at`, up to a day after it; logs an ERROR for older ones; saves the final results again for a non-hidden, non-draft VOTED GENERAL proposal frozen 15 min to a day ago whose saved results differ from its frozen votes |
 
 `task_update_votes` requires an explicit proposal ID for indexing. Completed
 proposals are not periodically re-indexed; legacy queued calls without an ID

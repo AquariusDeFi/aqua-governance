@@ -16,11 +16,15 @@ from aqua_governance.governance.db_locks import (
     _try_acquire_payment_sweep_lock,
     acquire_proposal_transition_lock,
 )
-from aqua_governance.governance.models import AssetToken, Proposal, ProposalQueueSlot
+from aqua_governance.governance.models import AssetToken, LogVote, Proposal, ProposalQueueSlot
 from aqua_governance.governance.onchain_hooks import execute_onchain_action
 from aqua_governance.governance.onchain_hooks.soroban import get_soroban_transaction
+from aqua_governance.governance.proposal_outcome import as_decimal
 from aqua_governance.governance.proposal_queue_slots import sync_proposal_queue_slot
-from aqua_governance.governance.task_logic.proposal_finalization import update_proposal_final_results
+from aqua_governance.governance.task_logic.proposal_finalization import (
+    _sum_votes_for_proposal,
+    update_proposal_final_results,
+)
 from aqua_governance.governance.task_logic.vote_indexing import IncompleteVoteSnapshot, update_proposal_votes_snapshot
 from aqua_governance.taskapp import app as celery_app
 
@@ -492,10 +496,36 @@ def _requeue_lost_final_snapshots(now) -> None:
         task_update_proposal_results.delay(proposal_id, True)
 
 
+def _complete_lost_general_tallies(now) -> None:
+    """Save the final results of a frozen GENERAL proposal whose saved results differ from its frozen votes.
+
+    Within a day of the freeze only, like a lost final snapshot.
+    """
+    frozen = Proposal.objects.filter(
+        hide=False,
+        draft=False,
+        proposal_status=Proposal.VOTED,
+        proposal_type=Proposal.PROPOSAL_TYPE_GENERAL,
+        votes_frozen_at__lte=now - LOST_FINAL_SNAPSHOT_DELAY,
+        votes_frozen_at__gte=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW,
+    ).order_by('id')
+    for proposal in frozen:
+        saved = {
+            LogVote.VOTE_FOR: proposal.vote_for_result,
+            LogVote.VOTE_AGAINST: proposal.vote_against_result,
+            LogVote.VOTE_ABSTAIN: proposal.vote_abstain_result,
+        }
+        if all(as_decimal(value) == _sum_votes_for_proposal(proposal, choice) for choice, value in saved.items()):
+            continue
+        logger.warning('Proposal %s votes are frozen but its final results were not saved; save them.', proposal.id)
+        update_proposal_final_results(proposal.id)
+
+
 @celery_app.task(ignore_result=True)
 def task_retry_failed_onchain_executions():
     _mark_stale_in_progress_onchain_executions_for_review()
     _requeue_lost_final_snapshots(timezone.now())
+    _complete_lost_general_tallies(timezone.now())
 
     proposals = Proposal.objects.filter(
         proposal_status=Proposal.VOTED,
