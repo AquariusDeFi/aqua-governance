@@ -240,6 +240,8 @@ class Proposal(AssetProposalInfo):
     onchain_execution_started_at = models.DateTimeField(null=True, blank=True)
     onchain_execution_submitted_at = models.DateTimeField(null=True, blank=True)
     onchain_execution_poll_count = models.PositiveIntegerField(default=0)
+    # Set by the final vote snapshot that froze voted_amount; results are not final before it.
+    votes_frozen_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     def __str__(self):
         return str(self.id)
