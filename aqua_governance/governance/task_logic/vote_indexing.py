@@ -162,7 +162,7 @@ def _build_raw_vote_groups(
                 all_choice_issuers,
                 expected_unlock_timestamp,
             ):
-                logger.info(
+                logger.warning(
                     'Skip claimable balance %s for proposal %s: claimants do not form a valid vote '
                     '(abs_before values: %s)',
                     claimable_balance.get('id'),
