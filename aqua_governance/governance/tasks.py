@@ -27,6 +27,9 @@ from aqua_governance.taskapp import app as celery_app
 
 logger = logging.getLogger(__name__)
 
+# Longer than a final snapshot takes, including its own retries (three, three minutes apart).
+LOST_FINAL_SNAPSHOT_DELAY = timedelta(minutes=15)
+
 
 def _start_due_scheduled_proposals(now) -> int:
     started_count = 0
@@ -199,6 +202,9 @@ def task_check_pending_proposal_payments():
 
 @celery_app.task(bind=True, ignore_result=True)
 def task_update_proposal_results(self, proposal_id: int, freezing_amount: bool = False):
+    if freezing_amount and Proposal.objects.filter(pk=proposal_id, votes_frozen_at__isnull=False).exists():
+        logger.info('Proposal %s votes are already frozen; skip the final snapshot.', proposal_id)
+        return
     if task_update_votes(proposal_id, freezing_amount) is False:
         if freezing_amount and Proposal.objects.filter(
             pk=proposal_id,
@@ -467,9 +473,21 @@ def task_poll_submitted_onchain_executions():
             )
 
 
+def _requeue_lost_final_snapshots(now) -> None:
+    proposal_ids = Proposal.objects.filter(
+        proposal_status=Proposal.VOTED,
+        votes_frozen_at__isnull=True,
+        end_at__lte=now - LOST_FINAL_SNAPSHOT_DELAY,
+    ).values_list('id', flat=True)
+    for proposal_id in proposal_ids:
+        logger.warning('Proposal %s has no final vote snapshot; queue it again.', proposal_id)
+        task_update_proposal_results.delay(proposal_id, True)
+
+
 @celery_app.task(ignore_result=True)
 def task_retry_failed_onchain_executions():
     _mark_stale_in_progress_onchain_executions_for_review()
+    _requeue_lost_final_snapshots(timezone.now())
 
     proposals = Proposal.objects.filter(
         proposal_status=Proposal.VOTED,

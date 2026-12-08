@@ -141,6 +141,7 @@ def _execute_onchain_action_if_needed(proposal: Proposal, has_fresh_ice_supply: 
 
         # Until the final snapshot has frozen the weights, these results are provisional.
         if proposal.votes_frozen_at is None:
+            logger.warning('Skip onchain action for proposal %s: votes are not frozen yet.', proposal.id)
             return
 
         if proposal.onchain_execution_status == Proposal.ONCHAIN_EXECUTION_SUCCESS:
