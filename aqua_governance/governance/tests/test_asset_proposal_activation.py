@@ -216,6 +216,7 @@ class AssetProposalActivationTests(TestCase):
     @patch('aqua_governance.governance.serializers_v2.inspect_envelope', return_value=Proposal.FINE)
     def test_submit_uses_submit_payment_cost(self, mock_check_xdr):
         queued = self._create_proposal()
+        Proposal.objects.filter(id=queued.id).update(last_updated_at=timezone.now() - timedelta(days=8))
         start_at, end_at = self._queue_window(weeks_ahead=1)
 
         serializer = SubmitSerializer(queued, data={

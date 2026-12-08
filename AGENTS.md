@@ -466,8 +466,8 @@ Registered in `aqua_governance/governance/urls.py`.
 |-----------|----------|---------------|
 | `ProposalCreateSerializer` | POST /proposal/ | Sets `draft=True`, `action=TO_CREATE`; `inspect_envelope` for the advisory verdict only |
 | `AssetProposalCreateSerializer` | POST /asset-proposal/ | Same, plus the asset triple and narrative fields |
-| `ProposalUpdateSerializer` | PUT/PATCH /proposal/{id}/ | Stages `new_*`; `proposed_by` and `text` are read-only, and `transaction_hash` / `envelope_xdr` are neither writable nor returned |
-| `SubmitSerializer` | POST /proposal/{id}/submit/ | Stages `action=TO_SUBMIT`; validates `new_start_at`, `new_end_at` against the weekly queue |
+| `ProposalUpdateSerializer` | PUT/PATCH /proposal/{id}/ | Stages `new_*`; `proposed_by` and `text` are read-only, and `transaction_hash` / `envelope_xdr` are neither writable nor returned. Writes under the row lock, and answers 404 if the locked row is no longer a public DISCUSSION proposal |
+| `SubmitSerializer` | POST /proposal/{id}/submit/ | Stages `action=TO_SUBMIT`; validates `new_start_at`, `new_end_at` against the weekly queue. Writes under the transition lock and the row lock, and answers 404 unless the locked row is still a public DISCUSSION proposal that is staged as `TO_SUBMIT` or was last updated `DISCUSSION_TIME` ago |
 | `ProposalDetailSerializer` | GET /proposal/{id}/ | Includes `history_proposal` (non-hidden) |
 | `ProposalListSerializer` | GET /proposal/ | Includes `logvote_set` |
 
