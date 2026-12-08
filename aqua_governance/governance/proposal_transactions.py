@@ -154,10 +154,14 @@ def _persist_retryable_verdict(proposal, *, expected_action, status, not_found):
 
 
 def _terminal_create_fields(proposal, expected_action):
-    """A rejected creation is retired: the row leaves the sweep and the public lists."""
+    """A rejected creation is retired: the row leaves the sweep and the public lists.
+
+    Its hash column is cleared, so the hash can be staged again on any proposal; the
+    rejection marker keeps the hash.
+    """
     if expected_action != proposal.TO_CREATE:
         return {}
-    return {'draft': False, 'action': proposal.NONE, 'hide': True}
+    return {'draft': False, 'action': proposal.NONE, 'hide': True, 'transaction_hash': None}
 
 
 def _claim_hashes(result, transaction_hash):
@@ -692,6 +696,7 @@ def _apply_asset_create_transaction(proposal, transition, result):
             locked_proposal.last_updated_at = timezone.now()
             if status != proposal.FINE:
                 locked_proposal.hide = True
+                locked_proposal.transaction_hash = None
                 # The same (proposal, hash) dedup the conditional UPDATE gives the other
                 # three paths: this one writes under the row lock instead, so the gate has
                 # to be read here rather than inferred from an updated row count.

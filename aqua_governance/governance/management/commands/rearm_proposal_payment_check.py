@@ -8,13 +8,16 @@ Horizon has not found for `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` leaves the sweep 
 re-arming restarts that clock.
 
 It is deliberately narrow: it re-arms the payment check and nothing else.  It does not
-promote a transition, does not touch a hash column, and does not release a burned hash -
-a hash in `ConsumedTransaction` stays burned, so re-arming a row cannot replay a payment.
+promote a transition and does not release a burned hash - a hash in `ConsumedTransaction`
+stays burned, so re-arming a row cannot replay a payment.  The one hash column it writes
+is a creation's: a rejected creation releases `transaction_hash`, so re-arming it with
+`--action TO_CREATE` puts the rejected hash back, and refuses if another proposal holds it.
 """
 import logging
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Q
 
 from aqua_governance.governance.models import Proposal
 
@@ -56,6 +59,7 @@ class Command(BaseCommand):
                 'payment_check_rejected_hash': proposal.payment_check_rejected_hash,
                 'payment_not_found_since': proposal.payment_not_found_since,
                 'hide': proposal.hide,
+                'transaction_hash': proposal.transaction_hash,
             }
             fields = {
                 'action': options['action'],
@@ -65,6 +69,17 @@ class Command(BaseCommand):
             }
             if options['unhide']:
                 fields['hide'] = False
+            if (
+                options['action'] == Proposal.TO_CREATE
+                and proposal.transaction_hash is None
+                and proposal.payment_check_rejected_hash
+            ):
+                rejected_hash = proposal.payment_check_rejected_hash
+                if Proposal.objects.filter(
+                    Q(transaction_hash__iexact=rejected_hash) | Q(new_transaction_hash__iexact=rejected_hash),
+                ).exists():
+                    raise CommandError('Transaction hash {0} is staged on another proposal.'.format(rejected_hash))
+                fields['transaction_hash'] = rejected_hash
 
             Proposal.objects.filter(id=proposal_id).update(**fields)
 
