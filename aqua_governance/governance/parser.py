@@ -8,13 +8,13 @@ from aqua_governance.governance.exceptions import GenerateGrouKeyException
 from aqua_governance.governance.models import LogVote, Proposal
 from aqua_governance.utils.stellar.asset import parse_asset_string
 
-AQUA_ASSET = Asset(settings.AQUA_ASSET_CODE, settings.AQUA_ASSET_ISSUER)
 ICE_ASSET = Asset(settings.GOVERNANCE_ICE_ASSET_CODE, settings.GOVERNANCE_ICE_ASSET_ISSUER)
 GDICE_ASSET = Asset(settings.GDICE_ASSET_CODE, settings.GDICE_ASSET_ISSUER)
 
 
 def is_supported_vote_asset(asset_string: str) -> bool:
-    return parse_asset_string(asset_string) in [AQUA_ASSET, ICE_ASSET, GDICE_ASSET]
+    # Only ICE votes count towards results.
+    return parse_asset_string(asset_string) in [ICE_ASSET, GDICE_ASSET]
 
 
 def parse_vote(vote_key: str, vote_group_index: int, claimable_balance: dict, proposal: Proposal, vote_choice: str,
