@@ -168,6 +168,26 @@ class FinalSnapshotRecoveryTests(TestCase):
                 self.assertEqual(proposal.vote_for_result, Decimal('0'))
                 LogVote.objects.filter(proposal=proposal).delete()
 
+    def test_an_error_saving_general_results_does_not_stop_the_asset_retries(self):
+        general = self.frozen_general(timedelta(minutes=20), vote_for_result=Decimal('0'))
+        asset = self.make_voted(
+            votes_frozen_at=timezone.now() - timedelta(minutes=19),
+            onchain_execution_status=Proposal.ONCHAIN_EXECUTION_FAILED,
+        )
+        finalized = []
+
+        def finalize(proposal_id):
+            if proposal_id == general.pk:
+                raise RuntimeError('results could not be saved')
+            finalized.append(proposal_id)
+
+        with patch(f'{TASKS}.update_proposal_final_results', side_effect=finalize), patch(
+            f'{TASKS}.task_update_proposal_results.delay',
+        ), self.assertLogs(TASKS, level='ERROR'):
+            task_retry_failed_onchain_executions()
+
+        self.assertEqual(finalized, [asset.pk])
+
     def test_finalization_without_frozen_votes_warns(self):
         proposal = self.make_voted()
 

@@ -7,6 +7,7 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
+from celery.exceptions import SoftTimeLimitExceeded
 from stellar_sdk import Server
 from stellar_sdk.soroban_rpc import GetTransactionStatus
 
@@ -499,7 +500,8 @@ def _requeue_lost_final_snapshots(now) -> None:
 def _complete_lost_general_tallies(now) -> None:
     """Save the final results of a frozen GENERAL proposal whose saved results differ from its frozen votes.
 
-    Within a day of the freeze only, like a lost final snapshot.
+    Within a day of the freeze only, like a lost final snapshot.  An error on one proposal is
+    logged and the next proposal is checked, so the rest of the retry task still runs.
     """
     frozen = Proposal.objects.filter(
         hide=False,
@@ -515,10 +517,15 @@ def _complete_lost_general_tallies(now) -> None:
             LogVote.VOTE_AGAINST: proposal.vote_against_result,
             LogVote.VOTE_ABSTAIN: proposal.vote_abstain_result,
         }
-        if all(as_decimal(value) == _sum_votes_for_proposal(proposal, choice) for choice, value in saved.items()):
-            continue
-        logger.warning('Proposal %s votes are frozen but its final results were not saved; save them.', proposal.id)
-        update_proposal_final_results(proposal.id)
+        try:
+            if all(as_decimal(value) == _sum_votes_for_proposal(proposal, choice) for choice, value in saved.items()):
+                continue
+            logger.warning('Proposal %s votes are frozen but its final results were not saved; save them.', proposal.id)
+            update_proposal_final_results(proposal.id)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:  # noqa: B902
+            logger.exception('Saving the final results of proposal %s failed.', proposal.id)
 
 
 @celery_app.task(ignore_result=True)
