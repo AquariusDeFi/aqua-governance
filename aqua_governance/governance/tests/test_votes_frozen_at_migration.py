@@ -1,7 +1,6 @@
 import json
 from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
-from unittest.mock import patch
 
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
@@ -13,8 +12,7 @@ from aqua_governance.governance.tests._factories import DEFAULT_PROPOSED_BY, QUA
 from aqua_governance.governance.tests._migrations import RestoresMigrationLeaf
 
 
-FIXED_NOW = datetime(2026, 12, 8, 12, 0, 0, tzinfo=datetime_timezone.utc)
-MIGRATION_NOW_PATCH = 'aqua_governance.governance.migrations.0034_proposal_votes_frozen_at.timezone.now'
+END = datetime(2026, 12, 8, 12, 0, 0, tzinfo=datetime_timezone.utc)
 
 
 class VotesFrozenAtMigrationTests(RestoresMigrationLeaf, TransactionTestCase):
@@ -40,18 +38,22 @@ class VotesFrozenAtMigrationTests(RestoresMigrationLeaf, TransactionTestCase):
         fields.update(overrides)
         return self.apps_0033.get_model('governance', 'Proposal').objects.create(**fields)
 
-    def test_forward_marks_only_proposals_closed_over_an_hour_ago(self):
-        closed_end = FIXED_NOW - timedelta(days=3)
+    def test_forward_marks_every_voted_proposal(self):
+        closed_end = END - timedelta(days=3)
+        just_closed_end = END - timedelta(minutes=10)
         closed = self._create_proposal(proposal_status='VOTED', end_at=closed_end)
-        just_closed = self._create_proposal(proposal_status='VOTED', end_at=FIXED_NOW - timedelta(minutes=10))
-        voting = self._create_proposal(proposal_status='VOTING', end_at=FIXED_NOW - timedelta(days=3))
+        just_closed = self._create_proposal(proposal_status='VOTED', end_at=just_closed_end)
+        voting = self._create_proposal(proposal_status='VOTING', end_at=END - timedelta(days=3))
+        discussion = self._create_proposal(proposal_status='DISCUSSION')
+        expired = self._create_proposal(proposal_status='EXPIRED')
 
-        with patch(MIGRATION_NOW_PATCH, return_value=FIXED_NOW):
-            executor = MigrationExecutor(connection)
-            executor.migrate(self.migrate_to)
+        executor = MigrationExecutor(connection)
+        executor.migrate(self.migrate_to)
         proposal_model = executor.loader.project_state(self.migrate_to).apps.get_model('governance', 'Proposal')
 
         frozen = dict(proposal_model.objects.values_list('pk', 'votes_frozen_at'))
         self.assertEqual(frozen[closed.pk], closed_end)
-        self.assertIsNone(frozen[just_closed.pk])
+        self.assertEqual(frozen[just_closed.pk], just_closed_end)
         self.assertIsNone(frozen[voting.pk])
+        self.assertIsNone(frozen[discussion.pk])
+        self.assertIsNone(frozen[expired.pk])

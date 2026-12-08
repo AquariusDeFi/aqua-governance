@@ -301,7 +301,7 @@ Phase 4 — Bulk DB operations:
 | hide | BooleanField | Soft delete (excluded from all public endpoints) |
 | draft | BooleanField | True until creation payment verified |
 | is_simple_proposal | BooleanField | Reserved for future custom voting options. Read-only in the admin; the quorum and outcome logic (`proposal_outcome.py`) does not consult it |
-| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision and `task_retry_failed_onchain_executions` skips the proposal. Migration 0034 sets it to `end_at` on VOTED proposals that closed more than an hour before it ran |
+| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision and `task_retry_failed_onchain_executions` skips the proposal. Migration 0034 sets it to `end_at` on every proposal that was VOTED when it ran |
 | discord_channel_url/name | URL/CharField | Discussion channel metadata |
 | discord_username | CharField(64) | Submitter's Discord handle |
 

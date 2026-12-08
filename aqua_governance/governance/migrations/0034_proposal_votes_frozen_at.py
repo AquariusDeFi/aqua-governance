@@ -1,18 +1,9 @@
-from datetime import timedelta
-
 from django.db import migrations, models
-from django.utils import timezone
 
 
 def mark_voted_proposals_frozen(apps, schema_editor):
-    # Proposals that closed more than an hour ago have been through their final snapshot (or are
-    # held for review), so on-chain retries keep working for them. A more recent one is left to
-    # its own final snapshot, which sets the field.
     Proposal = apps.get_model('governance', 'Proposal')
-    Proposal.objects.filter(
-        proposal_status='VOTED',
-        end_at__lte=timezone.now() - timedelta(hours=1),
-    ).update(votes_frozen_at=models.F('end_at'))
+    Proposal.objects.filter(proposal_status='VOTED').update(votes_frozen_at=models.F('end_at'))
 
 
 class Migration(migrations.Migration):
