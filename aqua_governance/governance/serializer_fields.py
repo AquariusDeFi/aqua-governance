@@ -19,8 +19,8 @@ class QuillField(serializers.Field):
 
     Input is accepted only when the proposal allow-list (``utils.rich_text``) keeps it
     unchanged: the payment memo commits to the exact text, so a text outside the allow-list
-    is refused rather than rewritten.  Output always passes through the allow-list, which
-    covers texts stored before it existed.
+    is refused rather than rewritten.  Every served text passes through the allow-list, and
+    a stored value that is not a string is served as an empty string.
 
     The input guards are load-bearing rather than defensive.  A value that is not a string,
     or that carries a surrogate code point, round-trips through PostgreSQL - the column
@@ -39,7 +39,7 @@ class QuillField(serializers.Field):
     def to_representation(self, value):
         if isinstance(value, str):
             return sanitize_proposal_html(value)
-        return value
+        return ''
 
     def to_internal_value(self, data):
         if not isinstance(data, str):

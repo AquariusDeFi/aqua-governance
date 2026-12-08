@@ -1,8 +1,7 @@
 """Proposal text markup: accepted on write only within the allow-list, served through it.
 
 The payment memo commits to the exact text, so a text with markup outside the allow-list
-is refused before payment rather than rewritten.  Texts stored earlier are served through
-the same allow-list.
+is refused rather than rewritten.  Every served text goes through the same allow-list.
 """
 import json
 import re
@@ -50,6 +49,27 @@ SCRIPTED_HTML = (
     '<script>window.marker = 4</script>'
 )
 SCRIPTED_HTML_SANITIZED = '<p>Body</p><img src="x"><a>link</a>'
+
+# URLs that a browser reads as ``data:`` after removing a tab, CR or LF, or a leading
+# control character or space; the rule keeps neither the link target nor the image source.
+STRIPPED_URL_HTML = (
+    '<p><a href="da\tta:text/plain,note">tab</a></p>',
+    '<p><a href="\x01data:text/plain,note">control</a></p>',
+    '<p><img src="data\n:text/plain,note"></p>',
+    '<p><img src=" data:text/plain,note"></p>',
+)
+STRIPPED_URL_HTML_SANITIZED = (
+    '<p><a>tab</a></p>',
+    '<p><a>control</a></p>',
+    '<p><img></p>',
+    '<p><img></p>',
+)
+
+OTHER_REL_HTML = '<p><a href="https://aqua.network/" rel="nofollow">A link</a></p>'
+OTHER_REL_HTML_SANITIZED = '<p><a href="https://aqua.network/">A link</a></p>'
+
+# What the editor writes for a link whose scheme it does not accept.
+EDITOR_PLACEHOLDER_LINK_HTML = '<p><a href="about:blank" rel="noopener noreferrer" target="_blank">A link</a></p>'
 
 
 def _quill(html):
@@ -116,6 +136,26 @@ class ProposalTextWriteTests(ProposalTextMarkupBase):
         self.assertEqual(Proposal.objects.get(id=response.data['id']).text.html, EDITOR_HTML)
         self.assertEqual(response.data['text'], EDITOR_HTML)
 
+    def test_a_url_with_characters_a_browser_removes_is_refused(self):
+        for index, html in enumerate(STRIPPED_URL_HTML):
+            with self.subTest(html=html):
+                response = self.post_create(html, 2100 + index)
+
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('text', response.data)
+
+    def test_a_link_rel_other_than_the_editor_value_is_refused(self):
+        response = self.post_create(OTHER_REL_HTML, 2110)
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('text', response.data)
+
+    def test_the_editor_placeholder_link_is_accepted_and_stored_unchanged(self):
+        response = self.post_create(EDITOR_PLACEHOLDER_LINK_HTML, 2120)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Proposal.objects.get(id=response.data['id']).text.html, EDITOR_PLACEHOLDER_LINK_HTML)
+
 
 class ProposalTextReadTests(ProposalTextMarkupBase):
     def test_stored_texts_are_served_through_the_allow_list(self):
@@ -138,7 +178,7 @@ class ProposalTextReadTests(ProposalTextMarkupBase):
         self.assertEqual(detail.data['history_proposal'][0]['text'], SCRIPTED_HTML_SANITIZED)
         listed = [row for row in listing.data['results'] if row['id'] == proposal.id]
         self.assertEqual(listed[0]['text'], SCRIPTED_HTML_SANITIZED)
-        # The stored text, which the payment memo committed to, is left as it was.
+        # The stored text is unchanged.
         proposal.refresh_from_db()
         self.assertEqual(proposal.text.html, SCRIPTED_HTML)
 
@@ -150,3 +190,27 @@ class ProposalTextReadTests(ProposalTextMarkupBase):
         data = re.search(r'<script id="quill-html-id_text" type="application/json">(.*?)</script>', output, re.S)
         self.assertIsNotNone(data, output)
         self.assertEqual(json.loads(data.group(1)), SCRIPTED_HTML_SANITIZED)
+
+    def test_stored_urls_with_characters_a_browser_removes_are_served_without_them(self):
+        for index, (html, sanitized) in enumerate(zip(STRIPPED_URL_HTML, STRIPPED_URL_HTML_SANITIZED)):
+            with self.subTest(html=html):
+                proposal = make_general_proposal(transaction_hash=distinct_hash(2200 + index), text=_quill(html))
+
+                response = self.client.get('/api/proposal/{0}/'.format(proposal.id))
+
+                self.assertEqual(response.data['text'], sanitized)
+
+    def test_a_stored_link_rel_other_than_the_editor_value_is_removed(self):
+        proposal = make_general_proposal(transaction_hash=distinct_hash(2210), text=_quill(OTHER_REL_HTML))
+
+        response = self.client.get('/api/proposal/{0}/'.format(proposal.id))
+
+        self.assertEqual(response.data['text'], OTHER_REL_HTML_SANITIZED)
+
+    def test_a_stored_text_that_is_not_a_string_is_served_as_an_empty_string(self):
+        proposal = make_general_proposal(transaction_hash=distinct_hash(2220), text=_quill(['<p>x</p>']))
+
+        response = self.client.get('/api/proposal/{0}/'.format(proposal.id))
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['text'], '')
