@@ -148,6 +148,7 @@ aqua-governance/
     │   ├── memo.py            # canonical + legacy memo grammar, MemoExpectation
     │   ├── payments.py        # verify_payment (Horizon), inspect_envelope (offline advisory)
     │   ├── requests.py        # load_all_records (Horizon cursor-pagination helper)
+    │   ├── rich_text.py       # sanitize_proposal_html: the allow-list for proposal text HTML (nh3)
     │   └── stellar/
     │       └── asset.py       # parse_asset_string helper
     └── taskapp/
@@ -274,7 +275,7 @@ Phase 4 — Bulk DB operations:
 |-------|------|-------|
 | proposed_by | CharField(56) | Creator's Stellar public key |
 | title | CharField(256) | |
-| text | QuillField | Rich HTML; serialized as plain HTML via QuillField serializer |
+| text | QuillField | Rich HTML; serialized as plain HTML via QuillField serializer, which accepts only HTML the allow-list in `utils/rich_text.py` keeps unchanged and serves every stored text through that allow-list |
 | version | PositiveSmallIntegerField | Incremented on each verified update |
 | vote_for_issuer | CharField(56) | Auto-generated random Stellar keypair on first save |
 | vote_against_issuer | CharField(56) | Auto-generated random Stellar keypair on first save |
@@ -546,7 +547,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 1. **No authentication, and no ownership check either.** All API endpoints are `AllowAny`, and *nothing* in the request proves ownership: the posted envelope is unsigned, so any caller can name any source account, and Horizon hands out the signed envelope of any past transaction on request. `ProposalViewSet._reject_declared_owner_mismatch()` (formerly `_check_owner_permissions()`, a name that no longer exists) compares the declared envelope source to `proposed_by` **as an input-consistency check only** — it exists to give an honest client with the wrong wallet connected a legible 403. Do not put a security decision behind it. Authorization is the on-chain payment, checked at promotion time (§4). Consequently, **staging is open**: anyone can overwrite another account's `new_title` / `new_text` / `new_transaction_hash`. That is a known, documented residual — the fix is that promotion refuses to apply what the payment does not attest, not a check at the staging layer.
 
-2. **QuillField serializer quirk**: `serializer_fields.QuillField.get_attribute()` hardcodes `instance.text.html` regardless of the field name. This works for `text` fields but must be overridden for `new_text`. `to_internal_value` wraps input HTML in a `Quill` object with empty delta.
+2. **QuillField serializer quirk**: `serializer_fields.QuillField.get_attribute()` hardcodes `instance.text.html` regardless of the field name. This works for `text` fields but must be overridden for `new_text`. `to_internal_value` refuses HTML that `utils.rich_text.sanitize_proposal_html` would change (a 400 before payment; the memo commits to the exact text, so it is never rewritten) and wraps accepted HTML in a `Quill` object with empty delta. `to_representation` returns the HTML through the same allow-list, so texts stored before it are served sanitized; the admin editor widget receives the text the same way.
 
 3. **Hardcoded `id=65` exclusion**: `ProposalViewSet` base queryset has `.exclude(id=65)`. Historical artifact — do not remove without checking data.
 

@@ -4,6 +4,8 @@ from django.utils.safestring import mark_safe
 
 from django_quill.widgets import QuillWidget, json_encode
 
+from aqua_governance.utils.rich_text import sanitize_proposal_html
+
 
 class CustomQuillWidget(QuillWidget):
 
@@ -34,5 +36,5 @@ class CustomQuillWidget(QuillWidget):
             'html_element_id': 'quill-html-{0}'.format(final_attrs['id']),
             'quill': final_attrs.get('quill', None),
             'value': final_attrs.get('value', None),
-            'html': html,
+            'html': sanitize_proposal_html(html) if isinstance(html, str) else html,
         }))
