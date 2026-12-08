@@ -66,6 +66,23 @@ class FinalSnapshotRecoveryTests(TestCase):
 
         self.assertEqual(self.queued_final_snapshots(), [(proposal.pk, True)])
 
+    def test_lost_final_snapshot_is_queued_again_within_a_day_of_the_close(self):
+        recent = self.make_voted(ended_ago=timedelta(hours=23))
+        old = self.make_voted(ended_ago=timedelta(hours=25))
+
+        with self.assertLogs(TASKS, level='ERROR') as logs:
+            queued = self.queued_final_snapshots()
+
+        self.assertEqual(queued, [(recent.pk, True)])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(str(old.pk), logs.records[0].getMessage())
+
+    def test_hidden_and_draft_proposals_are_not_queued_again(self):
+        self.make_voted(hide=True)
+        self.make_voted(draft=True)
+
+        self.assertEqual(self.queued_final_snapshots(), [])
+
     def test_recently_closed_proposal_is_left_to_its_own_final_snapshot(self):
         self.make_voted(ended_ago=timedelta(minutes=5))
 

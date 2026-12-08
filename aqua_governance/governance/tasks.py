@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 # Longer than a final snapshot takes, including its own retries (three, three minutes apart).
 LOST_FINAL_SNAPSHOT_DELAY = timedelta(minutes=15)
+# A final snapshot still missing after a day is left to an operator.
+LOST_FINAL_SNAPSHOT_RETRY_WINDOW = timedelta(hours=24)
 
 
 def _start_due_scheduled_proposals(now) -> int:
@@ -473,12 +475,19 @@ def task_poll_submitted_onchain_executions():
 
 
 def _requeue_lost_final_snapshots(now) -> None:
-    proposal_ids = Proposal.objects.filter(
+    unfrozen = Proposal.objects.filter(
+        hide=False,
+        draft=False,
         proposal_status=Proposal.VOTED,
         votes_frozen_at__isnull=True,
         end_at__lte=now - LOST_FINAL_SNAPSHOT_DELAY,
-    ).values_list('id', flat=True)
-    for proposal_id in proposal_ids:
+    )
+    stale_ids = list(
+        unfrozen.filter(end_at__lt=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW).order_by('id').values_list('id', flat=True),
+    )
+    if stale_ids:
+        logger.error('Proposals %s have no final vote snapshot a day after their end; not queued again.', stale_ids)
+    for proposal_id in unfrozen.filter(end_at__gte=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW).values_list('id', flat=True):
         logger.warning('Proposal %s has no final vote snapshot; queue it again.', proposal_id)
         task_update_proposal_results.delay(proposal_id, True)
 
