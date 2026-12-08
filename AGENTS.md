@@ -462,8 +462,9 @@ Registered in `aqua_governance/governance/urls.py`.
 | `/api/proposal/` | `vote_owner_public_key` | Stellar public key | Filter proposals voted on by account |
 | `/api/proposal/` | `active` | any truthy value | With `vote_owner_public_key`: show proposals with *unclaimed* votes; without it: shows `claimed=False` |
 | `/api/votes-for-proposal/` | `owner_public_key` | Stellar public key | Filter votes by `account_issuer` |
-| `/api/votes-for-proposal/` | `proposal_id` | integer | Filter votes by proposal |
-| Any | `ordering` | field names | Override sort order |
+| `/api/votes-for-proposal/` | `proposal_id` | integer | Filter votes by proposal; a non-integer is a 400 |
+| Any | `ordering` | field names | Override sort order. On `/api/proposal/` only list-serializer fields that are model columns are accepted; other names are ignored |
+| Any on the proposal and vote lists | any | — | A value containing a NUL character is a 400 |
 | Any | `limit` | integer | Override page size (default 30) |
 
 ### Serializer Classes (v2)

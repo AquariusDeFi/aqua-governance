@@ -351,7 +351,7 @@ class ProposalCreateSerializer(serializers.ModelSerializer):
     text = QuillField()
     title = serializers.CharField(max_length=256, trim_whitespace=False)
     transaction_hash = TransactionHashField(required=True, validators=[_hash_unique_validator()])
-    discord_username = serializers.CharField(required=True, allow_null=True)
+    discord_username = serializers.CharField(required=True, allow_null=True, max_length=64)
     payment_verification_status = serializers.SerializerMethodField()
 
     class Meta:
@@ -470,7 +470,7 @@ class AssetProposalCreateSerializer(serializers.ModelSerializer):
     text = QuillField()
     title = serializers.CharField(max_length=256, trim_whitespace=False)
     transaction_hash = TransactionHashField(required=True, validators=[_hash_unique_validator()])
-    discord_username = serializers.CharField(required=True, allow_null=True)
+    discord_username = serializers.CharField(required=True, allow_null=True, max_length=64)
 
     def get_payment_verification_status(self, obj):
         return obj.payment_verification_status
