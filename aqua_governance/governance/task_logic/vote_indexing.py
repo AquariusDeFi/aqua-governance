@@ -62,6 +62,13 @@ def update_proposal_votes_snapshot(
         request_builders = _build_request_builders(proposal, horizon_server)
 
         all_votes = proposal.logvote_set.filter(hide=False)
+        # A replacement chain is walked back only to the first balance a row already holds;
+        # that row carries the vote's original date and amount.
+        stored_vote_metadata = {
+            vote.claimable_balance_id: (vote.created_at, str(vote.original_amount))
+            for vote in all_votes
+            if vote.claimable_balance_id and vote.created_at is not None and vote.original_amount is not None
+        }
         raw_vote_groups = _build_raw_vote_groups(
             proposal=proposal,
             request_builders=request_builders,
@@ -96,15 +103,19 @@ def update_proposal_votes_snapshot(
                 horizon_server=horizon_server,
                 origin_cache=origin_cache,
                 incomplete_balance_ids=incomplete_balance_ids,
+                stored_vote_metadata=stored_vote_metadata,
             )
             new_log_vote.extend(group_new_votes)
             update_log_vote.extend(group_updated_votes)
             processed_vote_ids.update(group_processed_vote_ids)
 
         if incomplete_balance_ids:
-            raise IncompleteVoteSnapshot(
-                f'Proposal {proposal.pk} has unresolved original vote metadata: {sorted(incomplete_balance_ids)}',
-            )
+            message = f'Proposal {proposal.pk} has unresolved original vote metadata: {sorted(incomplete_balance_ids)}'
+            if freezing_amount or proposal.end_at is None or timezone.now() >= proposal.end_at:
+                raise IncompleteVoteSnapshot(message)
+            # Before the deadline the groups with unresolved votes are left as they are and
+            # the other groups are saved; a later run retries them.
+            logger.warning('%s; the other vote groups are saved.', message)
 
         stale_vote_ids = [
             vote.id for vote in all_votes
@@ -354,6 +365,7 @@ def reconcile_vote_group(
     horizon_server: Optional[Server] = None,
     origin_cache: Optional[dict[str, Optional[str]]] = None,
     incomplete_balance_ids: Optional[set[str]] = None,
+    stored_vote_metadata: Optional[dict[str, tuple]] = None,
 ) -> tuple[list[LogVote], list[LogVote], set[int]]:
     new_log_vote: list[LogVote] = []
     update_log_vote: list[LogVote] = []
@@ -392,6 +404,7 @@ def reconcile_vote_group(
             else:
                 metadata = _load_original_metadata(
                     horizon_server, raw_item['balance_id'], not raw_item['self_sponsored'], origin_cache,
+                    stored_vote_metadata,
                 )
                 if metadata is None:
                     if incomplete_balance_ids is not None:
@@ -455,6 +468,7 @@ def reconcile_vote_group(
             remaining_existing=remaining_existing,
             unresolved_service_raw=service_raw,
             origin_cache=origin_cache,
+            stored_vote_metadata=stored_vote_metadata,
         )
         for existing_vote, raw_item in origin_matches:
             _apply_update(existing_vote, raw_item)
@@ -539,13 +553,17 @@ def _resolve_origin_balance_id(
     horizon_server: Server,
     balance_id: Optional[str],
     origin_cache: dict[str, Optional[str]],
+    stored_vote_metadata: Optional[dict[str, tuple]] = None,
 ) -> Optional[str]:
+    """The origin of ``balance_id``, or the first balance on its chain that a vote row holds."""
     if not balance_id:
         return None
     if balance_id in origin_cache:
         return origin_cache[balance_id]
     try:
-        origin_balance_id = find_origin_claimable_balance_id(horizon_server, balance_id)
+        origin_balance_id = find_origin_claimable_balance_id(
+            horizon_server, balance_id, stop_balance_ids=stored_vote_metadata or (),
+        )
     except SoftTimeLimitExceeded:
         raise
     except Exception:
@@ -561,6 +579,7 @@ def _match_unresolved_service_replacements_by_origin(
     remaining_existing: list[LogVote],
     unresolved_service_raw: list[dict[str, Any]],
     origin_cache: dict[str, Optional[str]],
+    stored_vote_metadata: Optional[dict[str, tuple]] = None,
 ) -> list[tuple[LogVote, dict[str, Any]]]:
     existing_by_origin: dict[str, list[LogVote]] = {}
     for existing_vote in remaining_existing:
@@ -568,6 +587,7 @@ def _match_unresolved_service_replacements_by_origin(
             horizon_server=horizon_server,
             balance_id=existing_vote.claimable_balance_id,
             origin_cache=origin_cache,
+            stored_vote_metadata=stored_vote_metadata,
         )
         if origin_balance_id is None:
             continue
@@ -579,6 +599,7 @@ def _match_unresolved_service_replacements_by_origin(
             horizon_server=horizon_server,
             balance_id=raw_item.get("balance_id"),
             origin_cache=origin_cache,
+            stored_vote_metadata=stored_vote_metadata,
         )
         if origin_balance_id is None:
             continue
@@ -618,15 +639,20 @@ def _mark_votes_as_processed(votes: list[LogVote], processed_vote_ids: set[int])
             processed_vote_ids.add(vote.id)
 
 
-def _load_original_metadata(horizon_server, balance_id, restore_from_origin, origin_cache):
-    """Require one dated create operation on the original balance, never a fallback."""
+def _load_original_metadata(horizon_server, balance_id, restore_from_origin, origin_cache, stored_vote_metadata=None):
+    """Require one dated create operation on the original balance, never a fallback.
+
+    A replacement whose chain reaches a balance a vote row holds takes that row's date and amount.
+    """
     if horizon_server is None or not balance_id:
         return None
     metadata_balance_id = balance_id
     if restore_from_origin:
-        metadata_balance_id = _resolve_origin_balance_id(horizon_server, balance_id, origin_cache)
+        metadata_balance_id = _resolve_origin_balance_id(horizon_server, balance_id, origin_cache, stored_vote_metadata)
         if metadata_balance_id is None:
             return None
+        if stored_vote_metadata and metadata_balance_id in stored_vote_metadata:
+            return stored_vote_metadata[metadata_balance_id]
     try:
         response = (
             horizon_server.operations().for_claimable_balance(metadata_balance_id).order(desc=False).limit(200).call()

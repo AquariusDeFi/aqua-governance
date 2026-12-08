@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Collection, Optional
 
 from stellar_sdk import Server
 
@@ -14,12 +14,14 @@ def find_origin_claimable_balance_id(
     *,
     max_depth: int = 120,
     per_call_limit: int = 200,
+    stop_balance_ids: Collection[str] = (),
 ) -> Optional[str]:
     """
     Trace claimable-balance replacement chain backwards until first create operation
-    where sponsor is among claimant destinations.
+    where sponsor is among claimant destinations, or until a balance in
+    ``stop_balance_ids``, the start balance included.
 
-    Returns origin balance id on success, otherwise None.
+    Returns that balance id on success, otherwise None.
     """
     if not start_balance_id:
         logger.warning("Origin trace skipped: empty start_balance_id")
@@ -42,6 +44,14 @@ def find_origin_claimable_balance_id(
 
     current_balance_id = start_balance_id
     for depth in range(max_depth):
+        if current_balance_id in stop_balance_ids:
+            logger.info(
+                "Origin trace stopped for start=%s at a known balance=%s depth=%s",
+                start_balance_id,
+                current_balance_id,
+                depth,
+            )
+            return current_balance_id
         logger.debug(
             "Origin trace depth=%s balance_id=%s: loading claimable-balance operations",
             depth,

@@ -251,6 +251,8 @@ Phase 2 — Sort + Process each group:
     Find existing LogVote by (key, group_index):
       → found:  _make_updated_vote() → update_log_vote list
       → not found: _make_new_vote() → fetch Horizon ops for created_at/original_amount
+          (a melter replacement is walked back to its original balance, or only to the
+          first balance a LogVote already holds, whose created_at/original_amount it takes)
           Check duplicate by claimable_balance_id (hide=False):
           → dup found: _make_updated_vote() → update_log_vote list
           → no dup:    → new_log_vote list
@@ -263,6 +265,10 @@ Phase 4 — Bulk DB operations:
   LogVote.objects.bulk_create(new_log_vote)
   LogVote.objects.bulk_update(update_log_vote, [claimable_balance_id, amount, ...])
   LogVote.objects.bulk_update(claimed_log_vote, ["claimed"])
+
+Unresolved original metadata raises IncompleteVoteSnapshot on the final snapshot and on
+any run at or after end_at. Before end_at the affected groups are left as they are and
+the other groups are saved.
 ```
 
 ---
