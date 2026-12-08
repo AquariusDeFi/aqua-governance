@@ -202,9 +202,6 @@ def task_check_pending_proposal_payments():
 
 @celery_app.task(bind=True, ignore_result=True)
 def task_update_proposal_results(self, proposal_id: int, freezing_amount: bool = False):
-    if freezing_amount and Proposal.objects.filter(pk=proposal_id, votes_frozen_at__isnull=False).exists():
-        logger.info('Proposal %s votes are already frozen; skip the final snapshot.', proposal_id)
-        return
     if task_update_votes(proposal_id, freezing_amount) is False:
         if freezing_amount and Proposal.objects.filter(
             pk=proposal_id,

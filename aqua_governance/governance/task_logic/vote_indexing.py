@@ -48,12 +48,12 @@ def update_proposal_votes_snapshot(
 ) -> None:
     with transaction.atomic():
         if freezing_amount:
-            # A second final snapshot waits here for the first one and then changes nothing.
+            # A second final snapshot waits here for the first one and then leaves the votes as frozen.
             frozen_at = Proposal.objects.select_for_update().values_list('votes_frozen_at', flat=True).get(
                 pk=proposal.pk,
             )
             if frozen_at is not None:
-                logger.info('Proposal %s votes were frozen at %s; skip the final snapshot.', proposal.pk, frozen_at)
+                logger.info('Proposal %s votes were frozen at %s; keep them.', proposal.pk, frozen_at)
                 return
         expected_unlock_timestamp = get_expected_unlock_timestamp(proposal)
         request_builders = _build_request_builders(proposal, horizon_server)

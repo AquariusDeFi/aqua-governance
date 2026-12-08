@@ -76,12 +76,12 @@ class FinalSnapshotRecoveryTests(TestCase):
 
         self.assertEqual(self.queued_final_snapshots(), [])
 
-    def test_second_final_snapshot_changes_nothing(self):
+    def test_final_snapshot_of_a_frozen_proposal_keeps_its_votes_and_completes_the_tally(self):
         frozen_at = timezone.now() - timedelta(minutes=19)
         proposal = self.make_voted(
             factory=make_general_proposal,
             votes_frozen_at=frozen_at,
-            vote_for_result=Decimal('100'),
+            vote_for_result=Decimal('0'),
         )
         vote = LogVote.objects.create(
             proposal=proposal, claimable_balance_id='a', key='key', vote_choice=LogVote.VOTE_FOR,
@@ -89,9 +89,7 @@ class FinalSnapshotRecoveryTests(TestCase):
             voted_amount=Decimal('100'), account_issuer=DEFAULT_PROPOSED_BY, asset_code=settings.GDICE_ASSET_CODE,
         )
 
-        with patch(f'{TASKS}.update_proposal_final_results') as finalize:
-            listing = self.run_final_snapshot(proposal.pk)
-        finalize.assert_not_called()
+        listing = self.run_final_snapshot(proposal.pk)
         listing.assert_not_called()
 
         with patch(f'{INDEXING}.load_all_records', side_effect=[[], [], []]) as listing:
