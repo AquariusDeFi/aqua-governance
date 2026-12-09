@@ -15,7 +15,7 @@ from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from rest_framework.test import APIClient
@@ -126,6 +126,45 @@ class PaymentSweepIsolationTests(ProposalSweepBase):
             [args[0].id for args, _kwargs in mock_check.call_args_list],
             [first.id, second.id, third.id],
         )
+
+
+class PaymentSweepDraftTests(ProposalSweepBase):
+    def draft(self, index):
+        return self.pending(index, action=Proposal.TO_CREATE, draft=True, new_transaction_hash=None)
+
+    def swept_ids_in_order(self):
+        with patch(CHECK_TRANSACTION, return_value=None) as mock_check:
+            tasks.task_check_pending_proposal_payments()
+        return [args[0].id for args, _kwargs in mock_check.call_args_list]
+
+    def test_staged_changes_of_existing_proposals_are_swept_before_unpaid_drafts(self):
+        draft = self.draft(460)
+        update = self.pending(470)
+        submit = self.pending(480, action=Proposal.TO_SUBMIT)
+
+        self.assertEqual(self.swept_ids_in_order(), [update.id, submit.id, draft.id])
+
+    @override_settings(PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS=2)
+    def test_a_run_sweeps_at_most_the_configured_number_of_drafts_newest_first(self):
+        oldest, older, newer, newest = (self.draft(600 + 10 * index) for index in range(4))
+        update = self.pending(700)
+
+        self.assertEqual(self.swept_ids_in_order(), [update.id, newest.id, newer.id])
+
+    @override_settings(PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS=2)
+    def test_drafts_out_of_the_sweep_do_not_count_against_the_cap(self):
+        waiting = self.draft(800)
+        expired = self.draft(810)
+        hidden = self.pending(820, action=Proposal.TO_CREATE, draft=True, new_transaction_hash=None, hide=True)
+        newest = self.draft(830)
+        Proposal.objects.filter(id=expired.id).update(
+            payment_status=Proposal.HORIZON_ERROR,
+            payment_not_found_since=not_found_since(settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT),
+        )
+
+        swept = self.swept_ids_in_order()
+        self.assertEqual(swept, [newest.id, waiting.id])
+        self.assertNotIn(hidden.id, swept)
 
 
 class PaymentSweepOverlapGuardTests(ProposalSweepBase):

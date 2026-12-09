@@ -408,6 +408,11 @@ so three properties of it are load-bearing:
   costing Horizon traffic. So are rows whose `payment_not_found_since` is older than
   `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`: a hash Horizon has not found for that long. Re-arm
   one with `manage.py rearm_proposal_payment_check`; `/check_payment/` still asks Horizon.
+- **Staged changes before drafts, and a cap on drafts**: rows of existing proposals
+  (`draft=False`) are checked first, in id order; unpaid drafts follow, newest first, at most
+  `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` per run. Anyone can create a draft, so their number
+  must not set the length of a run or delay a paid update or submit. A draft left out of a
+  run is still confirmed by its own `/check_payment/` call.
 
 ### Task Call Chain
 
@@ -530,6 +535,7 @@ Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
 | `PROPOSAL_LEGACY_MEMO_ACCEPTED` | `True`. Whether `sha256(text_html)` is still accepted alongside the canonical `AQUA-GOV\|v1\|…` memo. Flip to `False` for v3 — an env flip with a deploy-free rollback, and the step that can strand an in-flight payment |
 | `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. **No `CACHES` is configured**, so any rate is per-process locmem multiplied by the worker count — point `CACHES['default']` at Redis before enabling it |
 | `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` | 24 h (`PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS`). How long the sweep keeps asking Horizon about a pending hash it has never found |
+| `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` | 100. How many unpaid drafts one sweep run asks Horizon about, newest first; staged changes of existing proposals are not capped |
 
 ### Advisory Lock IDs
 
