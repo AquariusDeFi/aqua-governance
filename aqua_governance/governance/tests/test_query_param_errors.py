@@ -1,10 +1,12 @@
 """Malformed query parameters and over-long fields get a 400; unknown ordering names are ignored.
 
 A page size above the cap is served at the cap, and a JSON body nested too deeply is a 400.
+The API reads no Basic or session credentials.
 """
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
 
@@ -150,3 +152,18 @@ class QueryParamErrorTests(TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertIn('detail', response.json())
+
+    def test_the_api_does_not_check_basic_or_session_credentials(self):
+        operator = User.objects.create_superuser('operator', 'operator@example.com', None)
+        wrong = self.client.get('/api/proposal-queue/', HTTP_AUTHORIZATION='Basic b3BlcmF0b3I6d3Jvbmc=')
+        malformed = self.client.get('/api/proposal-queue/', HTTP_AUTHORIZATION='Basic !!!')
+
+        self.assertEqual(wrong.status_code, 200)
+        self.assertEqual(malformed.status_code, 200)
+
+        self.client.force_login(operator)
+        admin = self.client.get('/open/cms/')
+        api = self.client.get('/api/proposal-queue/')
+
+        self.assertEqual(admin.status_code, 200)
+        self.assertEqual(api.status_code, 200)

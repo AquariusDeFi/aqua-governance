@@ -185,6 +185,8 @@ REST_FRAMEWORK = {
         'rest_framework.parsers.FormParser',
         'rest_framework.parsers.MultiPartParser',
     ],
+    # The API is public and reads no credentials; the admin authenticates through Django's own session middleware.
+    'DEFAULT_AUTHENTICATION_CLASSES': [],
 }
 
 # CORS headers settings
