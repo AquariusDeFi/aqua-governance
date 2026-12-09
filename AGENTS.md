@@ -462,7 +462,7 @@ Registered in `aqua_governance/governance/urls.py`.
 | Action | Method | URL | Description |
 |--------|--------|-----|-------------|
 | `submit_proposal` | POST | `/api/proposal/{id}/submit/` | Stage a submit (`action=TO_SUBMIT`); requires ≥7 day discussion. Applies nothing on its own |
-| `check_proposal_payment` | POST | `/api/proposal/{id}/check_payment/` | The promotion gate: verify the payment on Horizon and apply the staged transition. Takes no body |
+| `check_proposal_payment` | POST | `/api/proposal/{id}/check_payment/` | The promotion gate: verify the payment on Horizon and apply the staged transition. Takes no body. Answers with the detail fields and the verdict of this call; for a row the public detail endpoint does not serve after the check (a draft, or a rejected creation, which is hidden), the fields in `serializers_v2.UNPUBLISHED_CONTENT_EMPTY_VALUES` are empty |
 
 ### Filter Query Parameters
 
