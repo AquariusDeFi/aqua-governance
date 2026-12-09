@@ -488,7 +488,12 @@ Registered in `aqua_governance/governance/urls.py`.
 
 All three staging serializers reject a `transaction_hash` already held by another
 proposal's hash column (`__iexact`) or already present in `ConsumedTransaction` — a
-pre-payment 400 rather than an unrecoverable promotion failure. `serializers.py` (v1)
+pre-payment 400 rather than an unrecoverable promotion failure. That check is a read. When
+another request writes the same value to the same column after it (`transaction_hash` on
+create, `new_transaction_hash` on update and submit), the column's unique constraint refuses
+the write and the request gets the same 400. The constraint compares exact values, so this
+covers neither the other hash column nor the same hash in another letter case. Any other
+integrity error of the write is raised as it is. `serializers.py` (v1)
 holds **read** serializers only; it no longer has a create path.
 
 ### `get_queryset()` Dynamic Filtering (ProposalViewSet)
