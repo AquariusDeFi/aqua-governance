@@ -3,6 +3,10 @@
 Each melt claws a vote balance back and creates a replacement with the same claimants.  The
 indexer walks a replacement back only to the first balance a vote row already holds and takes
 that row's date and amount, so the length of the whole chain does not matter.
+
+A balance is a replacement only when a clawback precedes its create in the same transaction,
+which only the issuer of the asset can sign.  Any other balance starts its chain and is dated
+by its own create, whoever sponsored it.
 """
 from datetime import timedelta
 from decimal import Decimal
@@ -15,8 +19,13 @@ from django.utils import timezone
 from aqua_governance.governance.models import LogVote, Proposal
 from aqua_governance.governance.parser import generate_vote_key
 from aqua_governance.governance.task_logic.unlock_rules import get_expected_unlock_timestamp
-from aqua_governance.governance.task_logic.vote_indexing import update_proposal_votes_snapshot
-from aqua_governance.governance.tests._factories import DEFAULT_PROPOSED_BY, SECONDARY_ACCOUNT, make_general_proposal
+from aqua_governance.governance.task_logic.vote_indexing import IncompleteVoteSnapshot, update_proposal_votes_snapshot
+from aqua_governance.governance.tests._factories import (
+    DEFAULT_PROPOSED_BY,
+    SECONDARY_ACCOUNT,
+    TERTIARY_ACCOUNT,
+    make_general_proposal,
+)
 from aqua_governance.governance.tests.test_votes_closed_before_freeze import FakeHorizon
 
 
@@ -156,3 +165,75 @@ class LongReplacementChainTests(TestCase):
 
         saved = LogVote.objects.filter(proposal=self.proposal)
         self.assertEqual(list(saved.values_list('claimable_balance_id', flat=True)), ['new-vote'])
+
+    def sponsored_by_another_account(self, balance_id, at, owner=DEFAULT_PROPOSED_BY):
+        """A vote balance created and sponsored by an account that is not one of its claimants."""
+        create = self.create(balance_id, '1', at, sponsor=TERTIARY_ACCOUNT)
+        self.horizon.transaction_operations[create['transaction_hash']] = [create]
+        raw = self.raw_vote(balance_id, '1', owner=owner)
+        raw['sponsor'] = TERTIARY_ACCOUNT
+        return raw
+
+    def saved_votes(self):
+        return {
+            vote.claimable_balance_id: vote
+            for vote in LogVote.objects.filter(proposal=self.proposal)
+        }
+
+    def test_a_balance_another_account_sponsored_is_a_vote_dated_by_its_own_creation(self):
+        created_at = self.end - timedelta(days=1)
+        other = self.sponsored_by_another_account('other', created_at, owner=SECONDARY_ACCOUNT)
+        frozen_at = self.end + timedelta(minutes=1)
+
+        self.snapshot([other], frozen_at, freezing_amount=True)
+
+        self.proposal.refresh_from_db()
+        self.assertEqual(self.proposal.votes_frozen_at, frozen_at)
+        vote = self.saved_votes()['other']
+        self.assertEqual(vote.account_issuer, SECONDARY_ACCOUNT)
+        self.assertEqual(vote.created_at, created_at.replace(microsecond=0))
+        self.assertEqual(vote.voted_amount, Decimal('1'))
+
+    def test_a_balance_another_account_sponsored_after_the_deadline_is_not_counted(self):
+        self.create('own-vote', '100', self.end - timedelta(days=3))
+        late = self.sponsored_by_another_account('late', self.end + timedelta(seconds=1))
+        frozen_at = self.end + timedelta(minutes=1)
+
+        self.snapshot([self.raw_vote('own-vote', '100'), late], frozen_at, freezing_amount=True)
+
+        self.proposal.refresh_from_db()
+        self.assertEqual(self.proposal.votes_frozen_at, frozen_at)
+        self.assertEqual(set(self.saved_votes()), {'own-vote'})
+
+    def test_a_balance_another_account_sponsored_does_not_hold_the_voters_own_votes(self):
+        self.create('own-vote', '100', self.end - timedelta(days=3))
+        # Same voter, asset, choice and unlock time: the same vote group as the voter's own vote.
+        other = self.sponsored_by_another_account('other', self.end - timedelta(days=1))
+
+        self.snapshot([self.raw_vote('own-vote', '100'), other], self.end - timedelta(hours=1))
+
+        self.assertEqual(set(self.saved_votes()), {'own-vote', 'other'})
+
+    def test_a_replacement_of_a_balance_another_account_sponsored_keeps_its_date(self):
+        created_at = self.end - timedelta(days=3)
+        self.sponsored_by_another_account('other', created_at)
+        self.melt('other', 'melted', self.end - timedelta(days=2))
+        frozen_at = self.end + timedelta(minutes=1)
+
+        self.snapshot([self.raw_vote('melted', '100', service=True)], frozen_at, freezing_amount=True)
+
+        self.proposal.refresh_from_db()
+        self.assertEqual(self.proposal.votes_frozen_at, frozen_at)
+        vote = self.saved_votes()['melted']
+        self.assertEqual(vote.created_at, created_at.replace(microsecond=0))
+        self.assertEqual(vote.original_amount, Decimal('1'))
+
+    def test_a_replacement_whose_transaction_horizon_does_not_show_still_holds_the_final_snapshot(self):
+        self.create('origin', '100', self.end - timedelta(days=3))
+        self.melt('origin', 'melted', self.end - timedelta(days=2))
+        del self.horizon.transaction_operations['tx-melt-origin']
+
+        with self.assertRaises(IncompleteVoteSnapshot):
+            self.snapshot(
+                [self.raw_vote('melted', '100', service=True)], self.end + timedelta(minutes=1), freezing_amount=True,
+            )

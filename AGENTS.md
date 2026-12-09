@@ -250,7 +250,9 @@ Phase 2 — Sort + Process each group:
       → found:  _make_updated_vote() → update_log_vote list
       → not found: _make_new_vote() → fetch Horizon ops for created_at/original_amount
           (a melter replacement is walked back to its original balance, or only to the
-          first balance a LogVote already holds, whose created_at/original_amount it takes)
+          first balance a LogVote already holds, whose created_at/original_amount it takes;
+          a balance is a replacement only if a clawback precedes its create in the same
+          transaction, and any other balance is dated by its own create, whoever sponsored it)
           Check duplicate by claimable_balance_id (hide=False):
           → dup found: _make_updated_vote() → update_log_vote list
           → no dup:    → new_log_vote list
