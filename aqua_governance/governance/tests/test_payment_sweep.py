@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from rest_framework.test import APIClient
 
+import requests
 from django_quill.quill import Quill
 
 from aqua_governance.governance import proposal_transactions, tasks
@@ -165,6 +166,26 @@ class PaymentSweepDraftTests(ProposalSweepBase):
         swept = self.swept_ids_in_order()
         self.assertEqual(swept, [newest.id, waiting.id])
         self.assertNotIn(hidden.id, swept)
+
+
+class DraftCreationTests(TestCase):
+    def test_a_draft_is_created_when_the_ice_supply_request_fails(self):
+        payload = {
+            'proposed_by': DEFAULT_PROPOSED_BY,
+            'title': 'Supply unavailable',
+            'text': '<p>Text</p>',
+            'transaction_hash': distinct_hash(5100),
+            'envelope_xdr': 'create-xdr',
+            'discord_username': None,
+        }
+        with patch(INSPECT_ENVELOPE, return_value=Proposal.FINE), patch(
+            'aqua_governance.governance.models.requests.get', side_effect=requests.Timeout('no answer'),
+        ) as mock_get:
+            response = APIClient(raise_request_exception=False).post('/api/proposal/', payload, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(Proposal.objects.get(id=response.json()['id']).ice_circulating_supply, 0)
+        self.assertEqual(mock_get.call_args, call(settings.ICE_CIRCULATING_URL, timeout=10))
 
 
 class PaymentSweepOverlapGuardTests(ProposalSweepBase):
