@@ -136,7 +136,8 @@ aqua-governance/
     │   ├── consumed_transaction_backfill.py  # shared by migration 0031 and the command
     │   ├── db_locks.py        # advisory locks: asset transition, payment sweep
     │   ├── filters.py         # DRF filter backends (status, owner, vote_owner)
-    │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param)
+    │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param, capped at 1000)
+    │   ├── request_parsers.py # NestingLimitedJSONParser (too-deep JSON is a 400)
     │   ├── tasks.py           # All Celery tasks
     │   ├── task_logic/        # vote indexing + proposal finalization helpers
     │   ├── parser.py          # generate_vote_key, parse_vote (CB → LogVote)
@@ -148,6 +149,7 @@ aqua-governance/
     │   ├── memo.py            # canonical + legacy memo grammar, MemoExpectation
     │   ├── payments.py        # verify_payment (Horizon), inspect_envelope (offline advisory)
     │   ├── requests.py        # load_all_records (Horizon cursor-pagination helper)
+    │   ├── rich_text.py       # sanitize_proposal_html: the allow-list for proposal text HTML (nh3)
     │   └── stellar/
     │       └── asset.py       # parse_asset_string helper
     └── taskapp/
@@ -185,20 +187,18 @@ aqua-governance/
 
 ### Payment Verification — one gate, and one advisory check
 
-**The payment is the authorization.** There is no session, token or signature auth
-anywhere in this service, and the envelope a client posts is unsigned and therefore
-worthless as a credential (Horizon will also serve the *signed* envelope of any past
-transaction to anyone). What authorizes a transition is the AQUA payment Horizon
-attests, checked at promotion time. Everything in the HTTP request — the envelope,
-the staged `new_*` copy — is a claim to be checked.
+**The payment is the authorization.** What authorizes a transition is the AQUA payment
+Horizon attests, checked at promotion time. Nothing in the HTTP request authorizes
+anything: the posted envelope and the staged `new_*` copy are claims to be checked.
 
 **The gate: `verify_payment` (`utils/payments.py`), called from
 `proposal_transactions.check_transaction()`** via the beat sweep or
 `POST /api/proposal/{id}/check_payment/`. Four checks, all required:
 
-- **Check A — payer.** The AQUA payment *operation*'s own source (muxed `M…` folded to
-  its `G…`) must equal `proposal.proposed_by`. Operation level, not transaction level:
-  a transaction can pay 1 AQUA from the victim and the rest from the attacker.
+- **Check A — payer.** One AQUA payment operation carries the whole amount, and that
+  operation's own source (muxed `M…` folded to its `G…`) must equal
+  `proposal.proposed_by`. Read the operation's source, not the transaction's, and never
+  sum amounts across operations.
 - **Check B — single use.** Every hash the transaction resolves under (including a
   fee-bump's inner and outer hash) is claimed in `ConsumedTransaction`, as the **last**
   statement of the transaction that applies the transition. A payment authorizes exactly
@@ -213,15 +213,16 @@ the staged `new_*` copy — is a claim to be checked.
 
 Verdicts are `FINE | HORIZON_ERROR | FAILED_TRANSACTION | INVALID_PAYMENT | BAD_MEMO`.
 Only `HORIZON_ERROR` is retryable; a terminal verdict records
-`payment_check_rejected_hash` so the sweep stops re-asking Horizon about it.
+`payment_check_rejected_hash` so the sweep stops re-asking Horizon about it. A
+`HORIZON_ERROR` that is a 404 starts `payment_not_found_since`, and the sweep stops
+asking about that hash once it has stayed unknown for `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`.
 
 **The advisory check: `inspect_envelope` (`utils/payments.py`)**, called by the create /
 update / submit serializers at staging time. It parses the posted `envelope_xdr`
-offline and returns the same status vocabulary so an honest client learns *before
-signing* that its envelope is wrong. It is **not** a security control and no transition
-depends on it — anyone can post any envelope. Same for
-`ProposalViewSet._reject_declared_owner_mismatch`: it compares the envelope's declared
-source to `proposed_by` purely to give a wrong-wallet client a legible error.
+offline and returns the same status vocabulary so a client learns *before signing*
+that its envelope is wrong. It authorizes nothing and no transition depends on it. Same
+for `ProposalViewSet._reject_declared_owner_mismatch`: it compares the envelope's
+declared source to `proposed_by` only to give a wrong-wallet client a legible error.
 
 ### Vote Key Format
 
@@ -248,6 +249,8 @@ Phase 2 — Sort + Process each group:
     Find existing LogVote by (key, group_index):
       → found:  _make_updated_vote() → update_log_vote list
       → not found: _make_new_vote() → fetch Horizon ops for created_at/original_amount
+          (a melter replacement is walked back to its original balance, or only to the
+          first balance a LogVote already holds, whose created_at/original_amount it takes)
           Check duplicate by claimable_balance_id (hide=False):
           → dup found: _make_updated_vote() → update_log_vote list
           → no dup:    → new_log_vote list
@@ -260,6 +263,10 @@ Phase 4 — Bulk DB operations:
   LogVote.objects.bulk_create(new_log_vote)
   LogVote.objects.bulk_update(update_log_vote, [claimable_balance_id, amount, ...])
   LogVote.objects.bulk_update(claimed_log_vote, ["claimed"])
+
+Unresolved original metadata raises IncompleteVoteSnapshot on the final snapshot and on
+any run at or after end_at. Before end_at the affected groups are left as they are and
+the other groups are saved.
 ```
 
 ---
@@ -272,7 +279,7 @@ Phase 4 — Bulk DB operations:
 |-------|------|-------|
 | proposed_by | CharField(56) | Creator's Stellar public key |
 | title | CharField(256) | |
-| text | QuillField | Rich HTML; serialized as plain HTML via QuillField serializer |
+| text | QuillField | Rich HTML; serialized as plain HTML via QuillField serializer, which accepts only HTML the allow-list in `utils/rich_text.py` keeps unchanged and serves every stored text through that allow-list |
 | version | PositiveSmallIntegerField | Incremented on each verified update |
 | vote_for_issuer | CharField(56) | Auto-generated random Stellar keypair on first save |
 | vote_against_issuer | CharField(56) | Auto-generated random Stellar keypair on first save |
@@ -280,9 +287,10 @@ Phase 4 — Bulk DB operations:
 | proposal_type | Choice | GENERAL / ADD_ASSET / REMOVE_ASSET (asset types grouped as `ASSET_PROPOSAL_TYPES`) |
 | payment_status | Choice | FINE / HORIZON_ERROR / BAD_MEMO / INVALID_PAYMENT / FAILED_TRANSACTION |
 | payment_check_rejected_hash | CharField(64, null) | The pending hash a terminal verdict was recorded for; `''` means "there was no hash". Takes the row out of the beat sweep and dedups the operator alert. Cleared by every promotion, and by `manage.py rearm_proposal_payment_check` |
+| payment_not_found_since | DateTimeField(null) | When Horizon first answered 404 for the pending hash; an unreachable Horizon does not set it. Takes the row out of the beat sweep once older than `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`. Cleared by every staging write, every promotion, a found payment that cannot be applied yet (slot or asset conflict), and `rearm_proposal_payment_check` |
 | status | Choice | Legacy (TODO: remove) |
 | action | Choice | TO_CREATE / TO_UPDATE / TO_SUBMIT / NONE |
-| transaction_hash | CharField(64, unique) | Current/creation payment tx hash |
+| transaction_hash | CharField(64, unique) | Current/creation payment tx hash. A terminally rejected creation clears it (the hash stays in `payment_check_rejected_hash`), so the hash can be staged again |
 | new_transaction_hash | CharField(64, unique) | Pending update/submit tx hash |
 | envelope_xdr | TextField | Current transaction XDR |
 | new_envelope_xdr | TextField | Pending update/submit XDR |
@@ -294,9 +302,11 @@ Phase 4 — Bulk DB operations:
 | aqua_circulating_supply | DecimalField | AQUA supply snapshot at last update |
 | ice_circulating_supply | DecimalField | ICE supply snapshot at last update |
 | percent_for_quorum | PositiveSmallIntegerField | Default 20 (= 20% quorum required) |
+| separate_side_quorum | BooleanField | Default True: side quorum, For+Abstain for For and Against+Abstain for Against (`proposal_outcome.py`). False: pooled For+Against+Abstain quorum, set by migration 0033 on proposals whose voting had ended when it ran. Read-only in the API and admin |
 | hide | BooleanField | Soft delete (excluded from all public endpoints) |
 | draft | BooleanField | True until creation payment verified |
-| is_simple_proposal | BooleanField | Reserved for future custom voting options |
+| is_simple_proposal | BooleanField | Reserved for future custom voting options. Read-only in the admin; the quorum and outcome logic (`proposal_outcome.py`) does not consult it |
+| votes_frozen_at | DateTimeField(null) | Set by the final vote snapshot (`freezing_amount=True`). Until it is set, finalization takes no on-chain decision (and logs a WARNING), and `task_retry_failed_onchain_executions` does not finalize the proposal but queues its final snapshot again once `end_at` is 15 minutes past, for up to a day. Closing a proposal (VOTING → VOTED) clears it, so a re-opened proposal gets a new final snapshot. A final snapshot of a proposal that already has it leaves the votes unchanged and only recomputes the final tally from them. Migration 0034 sets it to `end_at` on every proposal that was VOTED when it ran |
 | discord_channel_url/name | URL/CharField | Discussion channel metadata |
 | discord_username | CharField(64) | Submitter's Discord handle |
 
@@ -333,7 +343,7 @@ by hand. It must be the **last** lock a transaction takes.
 | group_index | IntegerField | Position in sorted CB group (0 = largest amount) |
 | amount | DecimalField(20,7) | Current CB amount |
 | original_amount | DecimalField(20,7) | Amount when CB was first created |
-| voted_amount | DecimalField(20,7) | Frozen at voting end (`freezing_amount=True`) |
+| voted_amount | DecimalField(20,7) | Frozen at voting end (`freezing_amount=True`). 0 for a vote whose balance was gone by `end_at` (set by the snapshots that run before the deadline, and by the final snapshot from the Horizon operation that closed the balance, following clawback re-creations); NULL with `claimed=True` after the deadline means the balance closed after `end_at`, or its closing time could not be read and the row was left unchanged; finalization then uses `amount` |
 | claimed | BooleanField | CB claimed back by voter; excluded from active counts |
 | hide | BooleanField | Soft exclusion (spam / invalid / duplicate) |
 | transaction_link | URLField | Horizon transactions URL for this CB |
@@ -368,7 +378,7 @@ Defined in `aqua_governance/taskapp/__init__.py`.
 | `task_check_pending_proposal_payments` | Every 1 min | The payment sweep: `check_transaction()` for every non-hidden row with a pending action |
 | `task_check_expired_proposals` | Every 24h | Marks DISCUSSION → EXPIRED after 30 days inactive |
 | `task_poll_submitted_onchain_executions` | Every 1 min | Polls Soroban for submitted asset-registry executions |
-| `task_retry_failed_onchain_executions` | Every 10 min | Re-attempts FAILED/PENDING on-chain executions |
+| `task_retry_failed_onchain_executions` | Every 10 min | Re-attempts FAILED/PENDING on-chain executions of proposals whose votes are frozen (`votes_frozen_at`); queues the final snapshot again for a non-hidden, non-draft VOTED proposal still not frozen 15 min after `end_at`, up to a day after it; logs an ERROR for older ones; saves the final results again for a non-hidden, non-draft VOTED GENERAL proposal frozen 15 min to a day ago whose saved results differ from its frozen votes |
 
 `task_update_votes` requires an explicit proposal ID for indexing. Completed
 proposals are not periodically re-indexed; legacy queued calls without an ID
@@ -389,11 +399,23 @@ so three properties of it are load-bearing:
   session-level, not `pg_advisory_xact_lock`: the sweep must not hold a transaction open
   across Horizon calls, and its id must differ from the asset-transition lock, which the
   promotions themselves take.
-- **Per-row `try/except`**, because promotion now raises for real — a rejected claim, a
-  deadlock, a programming error. One poisoned row must not stop the rows behind it.
+- **Per-row `try/except`**, because promotion can raise — a rejected claim, a deadlock,
+  a programming error. One failing row must not stop the rows behind it.
 - **`.order_by('id')` plus a terminal-rejection filter**: rows whose pending hash equals
   `payment_check_rejected_hash` are excluded in SQL, so a permanently-failing row stops
-  costing Horizon traffic. Re-arm one with `manage.py rearm_proposal_payment_check`.
+  costing Horizon traffic. So are rows whose `payment_not_found_since` is older than
+  `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`: a hash Horizon has not found for that long. Re-arm
+  one with `manage.py rearm_proposal_payment_check`; `/check_payment/` still asks Horizon.
+- **Staged changes before drafts, and a cap on drafts**: rows of existing proposals
+  (`draft=False`) are checked first, in id order; unpaid drafts follow, newest first, at most
+  `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` per run. Anyone can create a draft, so their number
+  must not set the length of a run or delay a paid update or submit. A draft left out of a
+  run is still confirmed by its own `/check_payment/` call.
+- **A draft leaves the sweep after `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`** counted from its
+  `last_updated_at`, whether or not a run reached it, so a backlog beyond the cap clears in
+  one timeout instead of one cap's worth per timeout. For a draft, `last_updated_at` is its
+  creation time, renewed by `rearm_proposal_payment_check` and by a found payment that waits
+  for a conflicting asset proposal.
 
 ### Task Call Chain
 
@@ -426,7 +448,7 @@ task_check_pending_proposal_payments  [every minute]
 | `api/proposal/` | ProposalViewSet | v2 current | Full CRUD + submit + check_payment; excludes `id=65` |
 | `api/votes-for-proposal/` | LogVoteView | both | Vote listing only |
 | `api/asset-proposal/` | AssetProposalViewSet | v2 | Asset-governance proposals (`ADD_ASSET` / `REMOVE_ASSET`) |
-| `api/asset-tokens/` | AssetTokenView | v2 | On-chain asset-token registry |
+| `api/asset-tokens/` | AssetTokenView | v2 | On-chain asset-token registry; optional `whitelisted=true\|false` filter |
 | `api/proposal-queue/` | ProposalQueueViewSet | v2 | Weekly voting-slot booking / queue state |
 | `open/cms/` | Django Admin | — | Staff interface |
 
@@ -448,9 +470,10 @@ Registered in `aqua_governance/governance/urls.py`.
 | `/api/proposal/` | `vote_owner_public_key` | Stellar public key | Filter proposals voted on by account |
 | `/api/proposal/` | `active` | any truthy value | With `vote_owner_public_key`: show proposals with *unclaimed* votes; without it: shows `claimed=False` |
 | `/api/votes-for-proposal/` | `owner_public_key` | Stellar public key | Filter votes by `account_issuer` |
-| `/api/votes-for-proposal/` | `proposal_id` | integer | Filter votes by proposal |
-| Any | `ordering` | field names | Override sort order |
-| Any | `limit` | integer | Override page size (default 30) |
+| `/api/votes-for-proposal/` | `proposal_id` | integer | Filter votes by proposal; a non-integer is a 400 |
+| Any | `ordering` | field names | Override sort order. On `/api/proposal/` only list-serializer fields that are model columns are accepted; other names are ignored |
+| Any on the proposal and vote lists | any | — | A value containing a NUL character is a 400 |
+| Any | `limit` | integer | Override page size (default 30, at most 1000; a larger value is served as 1000) |
 
 ### Serializer Classes (v2)
 
@@ -458,8 +481,8 @@ Registered in `aqua_governance/governance/urls.py`.
 |-----------|----------|---------------|
 | `ProposalCreateSerializer` | POST /proposal/ | Sets `draft=True`, `action=TO_CREATE`; `inspect_envelope` for the advisory verdict only |
 | `AssetProposalCreateSerializer` | POST /asset-proposal/ | Same, plus the asset triple and narrative fields |
-| `ProposalUpdateSerializer` | PUT/PATCH /proposal/{id}/ | Stages `new_*`; `proposed_by` and `text` are read-only, and `transaction_hash` / `envelope_xdr` are neither writable nor returned |
-| `SubmitSerializer` | POST /proposal/{id}/submit/ | Stages `action=TO_SUBMIT`; validates `new_start_at`, `new_end_at` against the weekly queue |
+| `ProposalUpdateSerializer` | PUT/PATCH /proposal/{id}/ | Stages `new_*`; `proposed_by` and `text` are read-only, and `transaction_hash` / `envelope_xdr` are neither writable nor returned. Writes under the row lock, and answers 404 if the locked row is no longer a public DISCUSSION proposal |
+| `SubmitSerializer` | POST /proposal/{id}/submit/ | Stages `action=TO_SUBMIT`; validates `new_start_at`, `new_end_at` against the weekly queue. Writes under the transition lock and the row lock, and answers 404 unless the locked row is still a public DISCUSSION proposal that is staged as `TO_SUBMIT` or was last updated `DISCUSSION_TIME` ago |
 | `ProposalDetailSerializer` | GET /proposal/{id}/ | Includes `history_proposal` (non-hidden) |
 | `ProposalListSerializer` | GET /proposal/ | Includes `logvote_set` |
 
@@ -503,6 +526,7 @@ holds **read** serializers only; it no longer has a create path.
 | `PROPOSAL_COST` | 1,000,000 — dead. Its only remaining reference is an unreached fallback branch in `payments._resolve_payment_amount`; every caller passes an explicit amount (TODO: remove) |
 | `DISCUSSION_TIME` | `timedelta(days=7)` — minimum discussion before submit |
 | `EXPIRED_TIME` | `timedelta(days=30)` — auto-expire DISCUSSION proposals |
+| `DEFAULT_MIN_VOTING_DURATION_DAYS` / `ASSET_MIN_VOTING_DURATION_DAYS` | 7 / 7 — the voting time a submit promotion must still leave in its slot (`end_at` + 1 s − the later of `start_at` and now), for general / asset proposals. With weekly slots and 7 days, a submit confirmed after its slot has started is not applied: `check_payment` answers 409 `proposal_voting_window_too_short`, the payment is not consumed, `action` stays `TO_SUBMIT` and the operator is alerted |
 | `NETWORK_PASSPHRASE` | Stellar Public Network passphrase |
 
 Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
@@ -513,7 +537,9 @@ Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
 | Setting | Value |
 |---------|-------|
 | `PROPOSAL_LEGACY_MEMO_ACCEPTED` | `True`. Whether `sha256(text_html)` is still accepted alongside the canonical `AQUA-GOV\|v1\|…` memo. Flip to `False` for v3 — an env flip with a deploy-free rollback, and the step that can strand an in-flight payment |
-| `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. **No `CACHES` is configured**, so any rate is per-process locmem multiplied by the worker count — point `CACHES['default']` at Redis before enabling it |
+| `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. A rate needs a shared `CACHES['default']` (e.g. Redis): the default cache is per process |
+| `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` | 24 h (`PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS`). How long the sweep keeps asking Horizon about a pending hash it has never found |
+| `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` | 100. How many unpaid drafts one sweep run asks Horizon about, newest first; staged changes of existing proposals are not capped |
 
 ### Advisory Lock IDs
 
@@ -536,17 +562,17 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 ## 9. Important Patterns and Gotchas
 
-1. **No authentication, and no ownership check either.** All API endpoints are `AllowAny`, and *nothing* in the request proves ownership: the posted envelope is unsigned, so any caller can name any source account, and Horizon hands out the signed envelope of any past transaction on request. `ProposalViewSet._reject_declared_owner_mismatch()` (formerly `_check_owner_permissions()`, a name that no longer exists) compares the declared envelope source to `proposed_by` **as an input-consistency check only** — it exists to give an honest client with the wrong wallet connected a legible 403. Do not put a security decision behind it. Authorization is the on-chain payment, checked at promotion time (§4). Consequently, **staging is open**: anyone can overwrite another account's `new_title` / `new_text` / `new_transaction_hash`. That is a known, documented residual — the fix is that promotion refuses to apply what the payment does not attest, not a check at the staging layer.
+1. **Authorization is the payment, not the request.** All API endpoints are `AllowAny` and `REST_FRAMEWORK` sets no authentication classes (the admin keeps Django's session login). Authorization is the on-chain payment, checked at promotion time (§4); nothing in an API request establishes ownership. `ProposalViewSet._reject_declared_owner_mismatch()` compares the declared envelope source to `proposed_by` **as an input-consistency check only**, to give a client with the wrong wallet connected a legible 403. Do not put a security decision behind it, and do not add authorization at the staging layer: promotion applies only what the verified payment attests.
 
-2. **QuillField serializer quirk**: `serializer_fields.QuillField.get_attribute()` hardcodes `instance.text.html` regardless of the field name. This works for `text` fields but must be overridden for `new_text`. `to_internal_value` wraps input HTML in a `Quill` object with empty delta.
+2. **QuillField serializer quirk**: `serializer_fields.QuillField.get_attribute()` hardcodes `instance.text.html` regardless of the field name. This works for `text` fields but must be overridden for `new_text`. `to_internal_value` refuses HTML that `utils.rich_text.sanitize_proposal_html` would change (a 400 before payment; the memo commits to the exact text, so it is never rewritten) and wraps accepted HTML in a `Quill` object with empty delta. `to_representation` returns the HTML through the same allow-list, and an empty string for a stored value that is not a string; the admin editor widget receives the text the same way.
 
 3. **Hardcoded `id=65` exclusion**: `ProposalViewSet` base queryset has `.exclude(id=65)`. Historical artifact — do not remove without checking data.
 
 4. **Legacy v1 date cutoff**: `ProposalsView` (v1) hardcodes `created_at__lte=datetime(2022, 4, 15)`. Any proposal created after this date is invisible via the v1 API.
 
-5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with **no timeout**, and `AssetProposalCreateSerializer.create` runs that save inside `transaction.atomic()`. One hung request therefore holds a write transaction open. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
+5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request leaves `ice_circulating_supply` at its default, as a non-200 answer does. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
 
-6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since staging is unauthenticated and can change in between.
+6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since they can change in between.
 
 7. **`GenerateGrouKeyException` typo**: The exception class name is intentionally `GenerateGrouKeyException` (missing 'p'). It is imported consistently across the codebase — don't rename it without updating all imports.
 
@@ -558,13 +584,13 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 11. **`update_proposal_final_results` uses `update_fields`**: it saves only `['vote_for_result', 'vote_against_result', 'vote_abstain_result', 'ice_circulating_supply']`, then dispatches the on-chain hook if the ICE supply fetch was fresh. It lives in `task_logic/proposal_finalization.py`, not in `tasks.py`.
 
-12. **Legacy `PROPOSAL_COST` is dead**: the four functions that used to read it (`check_payment`, `check_xdr_payment`, `check_proposal_status`, `check_transaction_xdr`) no longer exist. Every caller now passes an explicit `PROPOSAL_CREATE_OR_UPDATE_COST` (100K) or `PROPOSAL_SUBMIT_COST` (900K), compared exactly, so the constant is reachable only through an unexercised fallback branch in `payments._resolve_payment_amount`.
+12. **Legacy `PROPOSAL_COST` is dead**: every caller passes an explicit `PROPOSAL_CREATE_OR_UPDATE_COST` (100K) or `PROPOSAL_SUBMIT_COST` (900K), compared exactly, so the constant is reachable only through an unexercised fallback branch in `payments._resolve_payment_amount`.
 
 13. **A hash is spent once, globally**: `ConsumedTransaction` is keyed on `transaction_hash` alone and is never updated. Never write it directly — go through `claim_transaction_hashes()`, and keep the claim as the **last** statement of the applying transaction so a rollback releases it. Deleting a proposal leaves its claims behind (`SET_NULL`) on purpose.
 
 14. **Operator commands** (`manage.py`, no other management commands exist):
     - `backfill_consumed_transactions [--dry-run]` — rebuilds the ledger from `Proposal.transaction_hash` and `HistoryProposal.transaction_hash`, skipping in-flight `TO_CREATE` rows. Idempotent; the same code migration `0031` runs. **Mandatory once after any deploy of this app that follows the migration.**
-    - `rearm_proposal_payment_check <id> --action <ACTION> [--unhide]` — clears `payment_check_rejected_hash`, resets `payment_status`, re-sets `action`. The only remedy for a terminal verdict, since `action` and `payment_status` are in `ProposalAdmin.readonly_fields`. Logs the before/after at ERROR; does **not** un-burn a claimed hash and does not restore `draft`.
+    - `rearm_proposal_payment_check <id> --action <ACTION> [--unhide]` — clears `payment_check_rejected_hash` and `payment_not_found_since`, resets `payment_status`, re-sets `action`, and on a draft sets `last_updated_at` to now so the sweep checks it again. The only remedy for a terminal verdict, since `action` and `payment_status` are in `ProposalAdmin.readonly_fields`. Re-arming a rejected creation with `--action TO_CREATE` puts its rejected hash back into `transaction_hash`, and refuses if another proposal holds that hash. Logs the before/after at ERROR; does **not** un-burn a claimed hash and does not restore `draft`.
 
 ---
 
@@ -595,10 +621,3 @@ pipenv run celery -A aqua_governance.taskapp beat -l info
 ```
 
 Settings module defaults to `config.settings.dev`. Set `DJANGO_SETTINGS_MODULE` to override.
-
----
-
-## 11. Related Docs
-
-Deeper design notes (overview, models, tasks, API, business logic) are kept in
-the Aquarius team's internal knowledge base — ask the team for access.

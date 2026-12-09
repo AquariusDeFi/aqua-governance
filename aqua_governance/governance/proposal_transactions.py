@@ -26,6 +26,8 @@ import re
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, OperationalError, transaction
+from django.db.models import Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from django_quill.quill import Quill
@@ -34,6 +36,7 @@ from aqua_governance.governance import payment_statuses
 from aqua_governance.governance.asset_tokens import (
     find_active_asset_proposal_conflict,
     serialize_asset_proposal_conflict,
+    upsert_asset_token_from_proposal,
 )
 from aqua_governance.governance.consumed_transactions import claim_transaction_hashes
 from aqua_governance.governance.db_locks import acquire_proposal_transition_lock
@@ -43,10 +46,10 @@ from aqua_governance.governance.proposal_constants import (
     CONSUMED_TRANSACTION_PURPOSE_SUBMIT,
     CONSUMED_TRANSACTION_PURPOSE_UPDATE,
 )
-from aqua_governance.governance.proposal_queue import validate_weekly_queue_slot
+from aqua_governance.governance.proposal_queue import validate_minimum_voting_duration, validate_weekly_queue_slot
 from aqua_governance.governance.proposal_queue_slots import find_queue_slot_conflict, sync_proposal_queue_slot
 from aqua_governance.governance.transitions import CreateTransition, SubmitTransition, UpdateTransition
-from aqua_governance.utils.payments import verify_payment
+from aqua_governance.utils.payments import REASON_TRANSACTION_NOT_FOUND, verify_payment
 
 
 logger = logging.getLogger(__name__)
@@ -134,19 +137,31 @@ def _persist_terminal_verdict(proposal, *, expected_action, status, transaction_
     return bool(updated)
 
 
-def _persist_retryable_verdict(proposal, *, expected_action, status):
-    """A non-terminal HORIZON_ERROR: same action guard, but no rejection is recorded."""
+def _persist_retryable_verdict(proposal, *, expected_action, status, not_found):
+    """A non-terminal HORIZON_ERROR: same action guard, but no rejection is recorded.
+
+    A "not found" answer starts the clock the beat sweep gives up on, and a repeat keeps
+    the first time.  An unreachable Horizon proves nothing about the hash, so it leaves the
+    clock alone.
+    """
+    fields = {'payment_status': status}
+    if not_found:
+        fields['payment_not_found_since'] = Coalesce('payment_not_found_since', Value(timezone.now()))
     return bool(type(proposal).objects.filter(
         id=proposal.id,
         action=expected_action,
-    ).update(payment_status=status))
+    ).update(**fields))
 
 
 def _terminal_create_fields(proposal, expected_action):
-    """A rejected creation is retired: the row leaves the sweep and the public lists."""
+    """A rejected creation is retired: the row leaves the sweep and the public lists.
+
+    Its hash column is cleared, so the hash can be staged again on any proposal; the
+    rejection marker keeps the hash.
+    """
     if expected_action != proposal.TO_CREATE:
         return {}
-    return {'draft': False, 'action': proposal.NONE, 'hide': True}
+    return {'draft': False, 'action': proposal.NONE, 'hide': True, 'transaction_hash': None}
 
 
 def _claim_hashes(result, transaction_hash):
@@ -166,6 +181,16 @@ def _claim(proposal, transition, result, purpose):
         purpose=purpose,
         payer=result.payer,
     )
+
+
+def _link_asset_token_after_payment(proposal):
+    """Write the asset token of a proposal whose payment has just been verified.
+
+    Runs before the claim, in the transaction that applies the transition, so a rejected
+    claim rolls the token back too.  A proposal that already has a link is left alone.
+    """
+    if proposal.is_asset_proposal and not proposal.asset_token_id:
+        upsert_asset_token_from_proposal(proposal, save=True)
 
 
 def _quill_from_html(text_html):
@@ -257,7 +282,12 @@ def _reject_payment(proposal, expected_action, transition, result):
     """Persist and report a non-FINE verdict for a transition that was not applied."""
     status = result.payment_status
     if status == payment_statuses.HORIZON_ERROR:
-        if _persist_retryable_verdict(proposal, expected_action=expected_action, status=status):
+        if _persist_retryable_verdict(
+            proposal,
+            expected_action=expected_action,
+            status=status,
+            not_found=result.reason == REASON_TRANSACTION_NOT_FOUND,
+        ):
             proposal.refresh_from_db()
         return {'outcome': 'payment_not_confirmed', 'payment_status': status}
 
@@ -412,6 +442,7 @@ def _apply_update_confirmation(proposal, transition, status):
     )
     proposal.payment_status = status
     proposal.payment_check_rejected_hash = None
+    proposal.payment_not_found_since = None
     proposal.last_updated_at = timezone.now()
     proposal.text = _quill_from_html(transition.text_html)
     proposal.title = transition.title
@@ -428,6 +459,7 @@ def _apply_update_confirmation(proposal, transition, status):
     # because the descriptor re-wraps it on the way out; clear the column explicitly so
     # operational queries can still use ``new_text IS NULL``.
     type(proposal).objects.filter(pk=proposal.pk).update(new_text=None)
+    _link_asset_token_after_payment(proposal)
 
 
 def _check_submit_transaction(proposal):
@@ -511,6 +543,20 @@ def _check_submit_transaction(proposal):
             return {
                 'outcome': 'expired',
                 'payment_status': status,
+            }
+
+        min_voting_duration_days = _min_voting_duration_days(locked_proposal)
+        try:
+            validate_minimum_voting_duration(new_start_at, new_end_at, now=now, min_days=min_voting_duration_days)
+        except ValidationError as exc:
+            _mark_submit_retry_state(locked_proposal, status)
+            _log_invalid_submit_window(locked_proposal, transition, status, exc)
+            proposal.refresh_from_db()
+            return {
+                'outcome': 'voting_window_too_short',
+                'payment_status': status,
+                'errors': _validation_error_details(exc),
+                'min_voting_duration_days': min_voting_duration_days,
             }
 
         asset_conflict = find_active_asset_proposal_conflict(proposal=locked_proposal)
@@ -612,6 +658,7 @@ def _check_create_transaction(proposal):
             locked_proposal.action = proposal.NONE
             locked_proposal.payment_status = status
             locked_proposal.payment_check_rejected_hash = None
+            locked_proposal.payment_not_found_since = None
             locked_proposal.save()
             _claim(locked_proposal, transition, result, CONSUMED_TRANSACTION_PURPOSE_CREATE)
     except IntegrityError:
@@ -645,8 +692,15 @@ def _apply_asset_create_transaction(proposal, transition, result):
             if status == proposal.FINE:
                 asset_conflict = find_active_asset_proposal_conflict(proposal=locked_proposal)
                 if asset_conflict is not None:
+                    # A found payment stops the not-found clock and renews the draft's
+                    # waiting time, so the sweep keeps retrying until the conflicting
+                    # proposal is done.
                     locked_proposal.payment_status = status
-                    locked_proposal.save(update_fields=['payment_status'])
+                    locked_proposal.payment_not_found_since = None
+                    locked_proposal.last_updated_at = timezone.now()
+                    locked_proposal.save(
+                        update_fields=['payment_status', 'payment_not_found_since', 'last_updated_at'],
+                    )
                     proposal.refresh_from_db()
                     return {
                         'outcome': 'asset_proposal_conflict',
@@ -660,6 +714,7 @@ def _apply_asset_create_transaction(proposal, transition, result):
             locked_proposal.last_updated_at = timezone.now()
             if status != proposal.FINE:
                 locked_proposal.hide = True
+                locked_proposal.transaction_hash = None
                 # The same (proposal, hash) dedup the conditional UPDATE gives the other
                 # three paths: this one writes under the row lock instead, so the gate has
                 # to be read here rather than inferred from an updated row count.
@@ -667,9 +722,11 @@ def _apply_asset_create_transaction(proposal, transition, result):
                 locked_proposal.payment_check_rejected_hash = rejection_marker
             else:
                 locked_proposal.payment_check_rejected_hash = None
+                locked_proposal.payment_not_found_since = None
             locked_proposal.payment_status = status
             locked_proposal.save()
             if status == proposal.FINE:
+                _link_asset_token_after_payment(locked_proposal)
                 _claim(locked_proposal, transition, result, CONSUMED_TRANSACTION_PURPOSE_CREATE)
     except TransactionAlreadyConsumedError as exc:
         outcome = _handle_transaction_reuse(proposal, proposal.TO_CREATE, transition, exc)
@@ -712,6 +769,7 @@ def _apply_submit_confirmation(
     _create_submit_history(source_proposal, proposal)
     proposal.payment_status = status
     proposal.payment_check_rejected_hash = None
+    proposal.payment_not_found_since = None
     proposal.start_at = transition.start_at
     proposal.end_at = transition.end_at
     proposal.proposal_status = proposal_status
@@ -724,6 +782,7 @@ def _apply_submit_confirmation(
     proposal.new_envelope_xdr = None
     proposal.new_transaction_hash = None
     proposal.save()
+    _link_asset_token_after_payment(proposal)
     if create_queue_slot:
         sync_proposal_queue_slot(proposal)
 
@@ -734,9 +793,21 @@ def _mark_submit_retry_state(proposal, status):
     A conditional UPDATE rather than a ``save()``: the caller's instance has been through a
     Horizon round trip and, on the booking-recovery path, through a rolled-back savepoint,
     so writing the whole row would revert whatever a concurrent request wrote meanwhile.
+    Horizon has found the payment, so the not-found clock stops and the sweep keeps
+    retrying the transition.
     """
-    type(proposal).objects.filter(id=proposal.id, action=proposal.TO_SUBMIT).update(payment_status=status)
+    type(proposal).objects.filter(id=proposal.id, action=proposal.TO_SUBMIT).update(
+        payment_status=status,
+        payment_not_found_since=None,
+    )
     proposal.payment_status = status
+    proposal.payment_not_found_since = None
+
+
+def _min_voting_duration_days(proposal):
+    if proposal.is_asset_proposal:
+        return settings.ASSET_MIN_VOTING_DURATION_DAYS
+    return settings.DEFAULT_MIN_VOTING_DURATION_DAYS
 
 
 def _resolve_submit_proposal_status(source_proposal, transition, now):

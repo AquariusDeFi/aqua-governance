@@ -1,7 +1,8 @@
 from typing import Optional
 
 from django.db.models import Exists, OuterRef, Prefetch
-from rest_framework.filters import BaseFilterBackend
+from rest_framework.exceptions import ValidationError
+from rest_framework.filters import BaseFilterBackend, OrderingFilter
 
 from aqua_governance.governance.models import Proposal, LogVote
 from aqua_governance.governance.vote_eligibility import eligible_votes
@@ -32,6 +33,25 @@ def apply_vote_owner_queryset_filters(queryset, request, public_key: Optional[st
     if is_active_vote_query(request):
         votes = votes.filter(claimed=False)
     return queryset.filter(Exists(votes))
+
+
+class NulQueryParamFilterBackend(BaseFilterBackend):
+    """Answers 400 to a query parameter that contains a NUL character, which PostgreSQL text cannot hold."""
+
+    def filter_queryset(self, request, queryset, view):
+        for name, values in request.query_params.lists():
+            if any('\x00' in value for value in values):
+                raise ValidationError({name: 'Null characters are not allowed.'})
+        return queryset
+
+
+class ModelFieldOrderingFilter(OrderingFilter):
+    """Orders by the serializer fields that are columns of the model; other names are ignored."""
+
+    def get_default_valid_fields(self, queryset, view, context=None):
+        columns = {field.name for field in queryset.model._meta.concrete_fields}
+        fields = super().get_default_valid_fields(queryset, view, context or {})
+        return [(name, label) for name, label in fields if name in columns]
 
 
 class HideFilterBackend(BaseFilterBackend):  # TODO: remove it
@@ -119,6 +139,19 @@ class ProposalVoteOwnerFilterBackend(BaseFilterBackend):
         return queryset.prefetch_related(build_logvote_prefetch(request))
 
 
+class AssetTokenWhitelistedFilterBackend(BaseFilterBackend):
+    def filter_queryset(self, request, queryset, view):
+        whitelisted_value = request.query_params.get('whitelisted', '').strip().lower()
+
+        if whitelisted_value == 'true':
+            return queryset.filter(whitelisted=True)
+
+        if whitelisted_value == 'false':
+            return queryset.filter(whitelisted=False)
+
+        return queryset
+
+
 class LogVoteOwnerFilterBackend(BaseFilterBackend):
     def filter_queryset(self, request, queryset, view):
         public_key = request.query_params.get('owner_public_key')
@@ -131,5 +164,9 @@ class LogVoteProposalIdFilterBackend(BaseFilterBackend):
     def filter_queryset(self, request, queryset, view):
         proposal_id = request.query_params.get('proposal_id', None)
         if proposal_id:
+            try:
+                proposal_id = int(proposal_id)
+            except ValueError:
+                raise ValidationError({'proposal_id': 'A valid integer is required.'})
             return queryset.filter(proposal=proposal_id)
         return queryset

@@ -194,6 +194,10 @@ class Proposal(AssetProposalInfo):
     # things clear it: staging a different hash stops the comparison matching, any staging
     # write resets it, and so does every promotion.
     payment_check_rejected_hash = models.CharField(max_length=64, null=True, blank=True)
+    # When Horizon first answered that the pending hash does not exist.  The beat sweep stops
+    # asking about a hash that has stayed unknown for PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT.
+    # Staging, promotion and the re-arm command clear it, so each attempt starts a new clock.
+    payment_not_found_since = models.DateTimeField(null=True, blank=True)
 
     vote_for_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
     vote_against_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
@@ -205,6 +209,8 @@ class Proposal(AssetProposalInfo):
     aqua_circulating_supply = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True)
     ice_circulating_supply = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True)
     percent_for_quorum = models.PositiveSmallIntegerField(blank=True, default=20)
+    # The quorum rule proposal_outcome applies: separate side when True, pooled when False.
+    separate_side_quorum = models.BooleanField(default=True)
 
     discord_channel_url = models.URLField(blank=True, null=True, default=settings.DEFAULT_DISCORD_URL)
     discord_channel_name = models.CharField(max_length=64, blank=True, null=True)
@@ -234,6 +240,8 @@ class Proposal(AssetProposalInfo):
     onchain_execution_started_at = models.DateTimeField(null=True, blank=True)
     onchain_execution_submitted_at = models.DateTimeField(null=True, blank=True)
     onchain_execution_poll_count = models.PositiveIntegerField(default=0)
+    # Set by the final vote snapshot that froze voted_amount; results are not final before it.
+    votes_frozen_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     def __str__(self):
         return str(self.id)
@@ -328,8 +336,12 @@ class Proposal(AssetProposalInfo):
         if not self.pk:
             # AQUA voting is deprecated: keep denominator based on ICE only for new proposals.
             self.aqua_circulating_supply = 0
-            response = requests.get(settings.ICE_CIRCULATING_URL)
-            if response.status_code == 200:
+            # A failed request leaves the default, like a non-200 answer; the final tally fetches the supply again.
+            try:
+                response = requests.get(settings.ICE_CIRCULATING_URL, timeout=10)
+            except requests.RequestException:
+                response = None
+            if response is not None and response.status_code == 200:
                 self.ice_circulating_supply = float(response.json()['ice_supply_amount'])
 
         super(Proposal, self).save(force_insert, force_update, using, update_fields)

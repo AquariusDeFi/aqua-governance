@@ -1,5 +1,6 @@
 import logging
 from datetime import timedelta
+from itertools import chain
 from typing import Optional
 
 from django.conf import settings
@@ -7,6 +8,7 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
+from celery.exceptions import SoftTimeLimitExceeded
 from stellar_sdk import Server
 from stellar_sdk.soroban_rpc import GetTransactionStatus
 
@@ -16,16 +18,25 @@ from aqua_governance.governance.db_locks import (
     _try_acquire_payment_sweep_lock,
     acquire_proposal_transition_lock,
 )
-from aqua_governance.governance.models import AssetToken, Proposal, ProposalQueueSlot
+from aqua_governance.governance.models import AssetToken, LogVote, Proposal, ProposalQueueSlot
 from aqua_governance.governance.onchain_hooks import execute_onchain_action
 from aqua_governance.governance.onchain_hooks.soroban import get_soroban_transaction
+from aqua_governance.governance.proposal_outcome import as_decimal
 from aqua_governance.governance.proposal_queue_slots import sync_proposal_queue_slot
-from aqua_governance.governance.task_logic.proposal_finalization import update_proposal_final_results
+from aqua_governance.governance.task_logic.proposal_finalization import (
+    _sum_votes_for_proposal,
+    update_proposal_final_results,
+)
 from aqua_governance.governance.task_logic.vote_indexing import IncompleteVoteSnapshot, update_proposal_votes_snapshot
 from aqua_governance.taskapp import app as celery_app
 
 
 logger = logging.getLogger(__name__)
+
+# Longer than a final snapshot takes, including its own retries (three, three minutes apart).
+LOST_FINAL_SNAPSHOT_DELAY = timedelta(minutes=15)
+# A final snapshot still missing after a day is left to an operator.
+LOST_FINAL_SNAPSHOT_RETRY_WINDOW = timedelta(hours=24)
 
 
 def _start_due_scheduled_proposals(now) -> int:
@@ -81,7 +92,9 @@ def _finish_due_voting_proposals(now) -> None:
     )
     for proposal in proposals:
         proposal.proposal_status = Proposal.VOTED
-        proposal.save(update_fields=['proposal_status'])
+        # A proposal closed again after being re-opened needs a new final snapshot.
+        proposal.votes_frozen_at = None
+        proposal.save(update_fields=['proposal_status', 'votes_frozen_at'])
         sync_proposal_queue_slot(proposal)
         task_update_proposal_results.delay(proposal.id, True)
 
@@ -159,7 +172,12 @@ def task_check_pending_proposal_payments():
         # A row whose pending hash is the one already terminally rejected can never
         # resolve differently, so it is filtered out in SQL rather than re-asked of
         # Horizon every minute.  The F comparison is NULL for a row that was never
-        # rejected, and Django's NOT (...) keeps such a row in the sweep.
+        # rejected, and Django's NOT (...) keeps such a row in the sweep.  A pending hash
+        # Horizon has not found for the whole timeout leaves the sweep the same way; the
+        # owner's /check_payment/ call still asks Horizon about it.  An unpaid draft leaves
+        # after the same timeout whether or not a run has reached it, counted from
+        # last_updated_at: its creation, renewed by a re-arm and by a found payment that
+        # waits for a conflicting proposal.
         proposals = (
             Proposal.objects.filter(hide=False)
             .exclude(action=Proposal.NONE)
@@ -171,9 +189,20 @@ def task_check_pending_proposal_payments():
                 ~Q(action=Proposal.TO_CREATE),
                 new_transaction_hash=F('payment_check_rejected_hash'),
             )
-            .order_by('id')
+            .exclude(
+                payment_not_found_since__lte=timezone.now() - settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT,
+            )
+            .exclude(
+                draft=True,
+                last_updated_at__lte=timezone.now() - settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT,
+            )
         )
-        for proposal in proposals:
+        # Staged changes of existing proposals are checked first, in id order.  Unpaid drafts
+        # follow, newest first and at most PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS of them, so the
+        # number of drafts bounds neither the length of a run nor the wait of a paid proposal.
+        staged_changes = proposals.filter(draft=False).order_by('id')
+        drafts = proposals.filter(draft=True).order_by('-id')[:settings.PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS]
+        for proposal in chain(staged_changes, drafts):
             try:
                 proposal_transactions.check_transaction(proposal)
             except Exception:
@@ -462,9 +491,60 @@ def task_poll_submitted_onchain_executions():
             )
 
 
+def _requeue_lost_final_snapshots(now) -> None:
+    unfrozen = Proposal.objects.filter(
+        hide=False,
+        draft=False,
+        proposal_status=Proposal.VOTED,
+        votes_frozen_at__isnull=True,
+        end_at__lte=now - LOST_FINAL_SNAPSHOT_DELAY,
+    )
+    stale_ids = list(
+        unfrozen.filter(end_at__lt=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW).order_by('id').values_list('id', flat=True),
+    )
+    if stale_ids:
+        logger.error('Proposals %s have no final vote snapshot a day after their end; not queued again.', stale_ids)
+    for proposal_id in unfrozen.filter(end_at__gte=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW).values_list('id', flat=True):
+        logger.warning('Proposal %s has no final vote snapshot; queue it again.', proposal_id)
+        task_update_proposal_results.delay(proposal_id, True)
+
+
+def _complete_lost_general_tallies(now) -> None:
+    """Save the final results of a frozen GENERAL proposal whose saved results differ from its frozen votes.
+
+    Within a day of the freeze only, like a lost final snapshot.  An error on one proposal is
+    logged and the next proposal is checked, so the rest of the retry task still runs.
+    """
+    frozen = Proposal.objects.filter(
+        hide=False,
+        draft=False,
+        proposal_status=Proposal.VOTED,
+        proposal_type=Proposal.PROPOSAL_TYPE_GENERAL,
+        votes_frozen_at__lte=now - LOST_FINAL_SNAPSHOT_DELAY,
+        votes_frozen_at__gte=now - LOST_FINAL_SNAPSHOT_RETRY_WINDOW,
+    ).order_by('id')
+    for proposal in frozen:
+        saved = {
+            LogVote.VOTE_FOR: proposal.vote_for_result,
+            LogVote.VOTE_AGAINST: proposal.vote_against_result,
+            LogVote.VOTE_ABSTAIN: proposal.vote_abstain_result,
+        }
+        try:
+            if all(as_decimal(value) == _sum_votes_for_proposal(proposal, choice) for choice, value in saved.items()):
+                continue
+            logger.warning('Proposal %s votes are frozen but its final results were not saved; save them.', proposal.id)
+            update_proposal_final_results(proposal.id)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:  # noqa: B902
+            logger.exception('Saving the final results of proposal %s failed.', proposal.id)
+
+
 @celery_app.task(ignore_result=True)
 def task_retry_failed_onchain_executions():
     _mark_stale_in_progress_onchain_executions_for_review()
+    _requeue_lost_final_snapshots(timezone.now())
+    _complete_lost_general_tallies(timezone.now())
 
     proposals = Proposal.objects.filter(
         proposal_status=Proposal.VOTED,
@@ -473,6 +553,9 @@ def task_retry_failed_onchain_executions():
             Proposal.ONCHAIN_EXECUTION_FAILED,
             Proposal.ONCHAIN_EXECUTION_PENDING,
         ],
+        # A proposal is VOTED and PENDING before its final snapshot runs; finalizing then would
+        # decide on weights that are not frozen yet.
+        votes_frozen_at__isnull=False,
     ).order_by('-id')
 
     for proposal in proposals:
