@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import struct
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -10,7 +11,7 @@ from django.test import SimpleTestCase, TestCase
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django_quill.quill import Quill
-from stellar_sdk import HashMemo
+from stellar_sdk import Account, Asset, Claimant, ClaimPredicate, HashMemo, Keypair, Network, TransactionBuilder
 from stellar_sdk.exceptions import ConnectionError as SdkConnectionError
 
 from aqua_governance.governance import proposal_transactions
@@ -60,6 +61,25 @@ def _create_expectation(text_html=PAYMENT_TEXT):
         title='Payment title',
         text_html=text_html,
     )
+
+
+def _envelope_with_one_entry_or_predicate():
+    """A well-formed envelope whose claim predicate is an OR of one entry instead of two."""
+    source = Keypair.from_public_key(DEFAULT_PROPOSED_BY).public_key
+    transaction = (
+        TransactionBuilder(Account(source, 1), Network.PUBLIC_NETWORK_PASSPHRASE, base_fee=100)
+        .append_create_claimable_balance_op(
+            Asset.native(),
+            '1',
+            [Claimant(source, ClaimPredicate.predicate_not(ClaimPredicate.predicate_unconditional()))],
+        )
+        .set_timeout(0)
+        .build()
+    )
+    raw = base64.b64decode(transaction.to_xdr())
+    not_unconditional = struct.pack('>iii', 3, 1, 0)
+    or_of_one = struct.pack('>iii', 2, 1, 0)
+    return base64.b64encode(raw.replace(not_unconditional, or_of_one)).decode()
 
 
 def _aqua_payment(amount=None):
@@ -210,6 +230,13 @@ class PaymentVerificationTests(SimpleTestCase):
         envelope_xdr, expectation = self._envelope()
 
         self.assertEqual(self._inspect(envelope_xdr, expectation), payment_statuses.FINE)
+
+    def test_inspect_envelope_rejects_an_envelope_the_parser_cannot_read(self):
+        _envelope_xdr, expectation = self._envelope()
+
+        for envelope_xdr in [_envelope_with_one_entry_or_predicate(), '', '!!!', 'AAA', 'AAAA']:
+            with self.subTest(envelope_xdr=envelope_xdr[:20]):
+                self.assertEqual(self._inspect(envelope_xdr, expectation), payment_statuses.INVALID_PAYMENT)
 
     def test_inspect_envelope_accepts_the_legacy_text_memo(self):
         text_hash = hashlib.sha256(PAYMENT_TEXT.encode('utf-8')).hexdigest()

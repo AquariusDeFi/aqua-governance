@@ -447,9 +447,11 @@ def inspect_envelope(*, envelope_xdr, expected_payer, memo_expectation, payment_
 
     try:
         transaction_envelope = TransactionEnvelope.from_xdr(envelope_xdr, settings.NETWORK_PASSPHRASE)
-    except (AttributeError, EOFError, TypeError, ValueError):
-        # Horizon is not involved in decoding an envelope, so a bad envelope is an invalid
-        # payment and not a retryable outage.  Fee-bump envelopes land here too.
+    except Exception:  # noqa: B902
+        # The bytes come from the caller, and the XDR decoder raises many exception types
+        # for malformed input (EOFError, IndexError, ValueError, ...), so any failure to
+        # decode is an invalid envelope.  Horizon is not involved, so it is never a
+        # retryable outage.  Fee-bump envelopes land here too.
         return payment_statuses.INVALID_PAYMENT
 
     try:
