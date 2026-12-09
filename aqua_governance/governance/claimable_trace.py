@@ -21,8 +21,11 @@ def find_origin_claimable_balance_id(
     to a balance in ``stop_balance_ids``, the start balance included.
 
     A balance is a replacement when the operation before its create, in the same
-    transaction, claws back the previous balance; only the issuer of the asset can do that.
-    The chain starts at the first balance created otherwise, whoever sponsored it.
+    transaction, claws back a balance of the same asset for the same claimant destinations.
+    Only the issuer of an asset can claw it back, so the asset is compared: anyone can claw
+    back a balance of an asset they issue.  The chain starts at the first balance created
+    otherwise, whoever sponsored it.  A balance in ``stop_balance_ids`` is returned as soon
+    as the walk reaches it, without that comparison.
 
     Returns that balance id, or None when Horizon does not show the chain.
     """
@@ -46,6 +49,8 @@ def find_origin_claimable_balance_id(
     )
 
     current_balance_id = start_balance_id
+    # The balance the walk stepped back from, with its asset and claimant destinations.
+    stepped_from: Optional[tuple[str, Any, frozenset[str]]] = None
     for depth in range(max_depth):
         if current_balance_id in stop_balance_ids:
             logger.info(
@@ -94,6 +99,16 @@ def find_origin_claimable_balance_id(
                 len(records),
             )
             return None
+
+        if stepped_from is not None and _asset_and_destinations(create_op) != stepped_from[1:]:
+            logger.info(
+                'Origin trace found origin for start=%s: origin=%s depth=%s (the clawed-back balance '
+                'has another asset or other claimants)',
+                start_balance_id,
+                stepped_from[0],
+                depth,
+            )
+            return stepped_from[0]
 
         if _sponsor_in_claimant_destinations(create_op):
             logger.info(
@@ -181,6 +196,7 @@ def find_origin_claimable_balance_id(
             current_balance_id,
             previous_balance_id,
         )
+        stepped_from = (current_balance_id, *_asset_and_destinations(create_op))
         current_balance_id = str(previous_balance_id)
 
     logger.warning(
@@ -207,6 +223,11 @@ def _operation_index(tx_records: list[dict[str, Any]], operation_id: str) -> Opt
         if str(operation.get('id')) == operation_id:
             return index
     return None
+
+
+def _asset_and_destinations(create_operation: dict[str, Any]) -> tuple[Any, frozenset[str]]:
+    destinations = frozenset(claimant.get('destination') for claimant in create_operation.get('claimants') or [])
+    return create_operation.get('asset'), destinations
 
 
 def _sponsor_in_claimant_destinations(create_operation: dict[str, Any]) -> bool:

@@ -4,9 +4,9 @@ Each melt claws a vote balance back and creates a replacement with the same clai
 indexer walks a replacement back only to the first balance a vote row already holds and takes
 that row's date and amount, so the length of the whole chain does not matter.
 
-A balance is a replacement only when a clawback precedes its create in the same transaction,
-which only the issuer of the asset can sign.  Any other balance starts its chain and is dated
-by its own create, whoever sponsored it.
+A balance is a replacement only when the operation just before its create, in the same
+transaction, claws back a balance of the same asset for the same claimant destinations.  Any
+other balance starts its chain and is dated by its own create, whoever sponsored it.
 """
 from datetime import timedelta
 from decimal import Decimal
@@ -26,7 +26,7 @@ from aqua_governance.governance.tests._factories import (
     TERTIARY_ACCOUNT,
     make_general_proposal,
 )
-from aqua_governance.governance.tests.test_votes_closed_before_freeze import FakeHorizon
+from aqua_governance.governance.tests.test_votes_closed_before_freeze import FakeHorizon, _Operations
 
 
 INDEXING = 'aqua_governance.governance.task_logic.vote_indexing'
@@ -34,6 +34,8 @@ ICE_ISSUER = settings.GDICE_ASSET_ISSUER
 ICE_ASSET = f'{settings.GDICE_ASSET_CODE}:{ICE_ISSUER}'
 # More replacements than the origin walk follows from one balance.
 CHAIN_LENGTH = 130
+# An asset any account can issue with clawback enabled.
+OTHER_ASSET = f'OTHER:{TERTIARY_ACCOUNT}'
 
 
 class LongReplacementChainTests(TestCase):
@@ -250,3 +252,133 @@ class LongReplacementChainTests(TestCase):
             self.snapshot(
                 [self.raw_vote('melted', '100', service=True)], self.end + timedelta(minutes=1), freezing_amount=True,
             )
+
+    def created_after_a_clawback(self, balance_id, at, clawed_back_id, between=()):
+        """A balance created by another account in a transaction that first claws ``clawed_back_id`` back.
+
+        ``between`` lists the types of operations placed between the clawback and the create.
+        """
+        transaction_hash = f'tx-{balance_id}'
+        clawback = self.operation(
+            'clawback_claimable_balance', at, transaction_hash,
+            source_account=TERTIARY_ACCOUNT, balance_id=clawed_back_id,
+        )
+        self.horizon.balance_operations[clawed_back_id].append(clawback)
+        others = [self.operation(operation_type, at, transaction_hash) for operation_type in between]
+        create = self.create(balance_id, '1', at, sponsor=TERTIARY_ACCOUNT, transaction_hash=transaction_hash)
+        self.horizon.transaction_operations[transaction_hash] = [clawback, *others, create]
+        raw = self.raw_vote(balance_id, '1')
+        raw['sponsor'] = TERTIARY_ACCOUNT
+        return raw
+
+    def balance(self, balance_id, at, asset=OTHER_ASSET, claimants=None, sponsor=DEFAULT_PROPOSED_BY):
+        """A balance created on its own, by default of another asset for the vote's claimants."""
+        create = self.operation(
+            'create_claimable_balance', at, f'tx-create-{balance_id}',
+            sponsor=sponsor, asset=asset, amount='999999', claimants=claimants or self.claimants(),
+        )
+        self.horizon.balance_operations[balance_id] = [create]
+        self.horizon.transaction_operations[create['transaction_hash']] = [create]
+
+    def test_a_clawback_of_another_asset_does_not_date_the_balance_created_after_it(self):
+        created_at = self.end - timedelta(days=1)
+        frozen_at = self.end + timedelta(minutes=1)
+        for sponsor in [DEFAULT_PROPOSED_BY, TERTIARY_ACCOUNT]:
+            with self.subTest(clawed_back_balance_sponsor=sponsor):
+                LogVote.objects.all().delete()
+                Proposal.objects.filter(pk=self.proposal.pk).update(votes_frozen_at=None)
+                self.proposal.refresh_from_db()
+                self.balance(f'other-asset-{sponsor}', self.end - timedelta(days=5), sponsor=sponsor)
+                raw = self.created_after_a_clawback(f'vote-{sponsor}', created_at, f'other-asset-{sponsor}')
+
+                self.snapshot([raw], frozen_at, freezing_amount=True)
+
+                vote = self.saved_votes()[f'vote-{sponsor}']
+                self.assertEqual(vote.created_at, created_at.replace(microsecond=0))
+                self.assertEqual(vote.original_amount, Decimal('1'))
+                self.assertEqual(vote.voted_amount, Decimal('1'))
+
+    def test_a_balance_created_after_the_deadline_behind_a_clawback_of_another_asset_is_not_counted(self):
+        self.create('own-vote', '100', self.end - timedelta(days=3))
+        self.balance('other-asset', self.end - timedelta(days=5))
+        late = self.created_after_a_clawback('late', self.end + timedelta(seconds=30), 'other-asset')
+        frozen_at = self.end + timedelta(minutes=1)
+
+        self.snapshot([self.raw_vote('own-vote', '100'), late], frozen_at, freezing_amount=True)
+
+        self.proposal.refresh_from_db()
+        self.assertEqual(self.proposal.votes_frozen_at, frozen_at)
+        self.assertEqual(set(self.saved_votes()), {'own-vote'})
+
+    def test_a_clawback_of_a_balance_with_other_claimants_does_not_date_the_balance_created_after_it(self):
+        created_at = self.end - timedelta(days=1)
+        self.balance(
+            'other-claimants', self.end - timedelta(days=5),
+            asset=ICE_ASSET, claimants=self.claimants(SECONDARY_ACCOUNT),
+        )
+        raw = self.created_after_a_clawback('vote', created_at, 'other-claimants')
+
+        self.snapshot([raw], self.end + timedelta(minutes=1), freezing_amount=True)
+
+        vote = self.saved_votes()['vote']
+        self.assertEqual(vote.created_at, created_at.replace(microsecond=0))
+        self.assertEqual(vote.original_amount, Decimal('1'))
+
+    def test_a_long_chain_of_clawbacks_of_another_asset_does_not_hold_the_final_snapshot(self):
+        # Each balance of the other asset is clawed back and re-created, more times than the walk follows.
+        self.balance('other-0', self.end - timedelta(days=5), sponsor=TERTIARY_ACCOUNT)
+        for index in range(1, CHAIN_LENGTH + 1):
+            transaction_hash = f'tx-other-{index}'
+            clawback = self.operation(
+                'clawback_claimable_balance', self.end - timedelta(days=4), transaction_hash,
+                balance_id=f'other-{index - 1}',
+            )
+            self.horizon.balance_operations[f'other-{index - 1}'].append(clawback)
+            create = self.operation(
+                'create_claimable_balance', self.end - timedelta(days=4), transaction_hash,
+                sponsor=TERTIARY_ACCOUNT, asset=OTHER_ASSET, amount='1', claimants=self.claimants(),
+            )
+            self.horizon.balance_operations[f'other-{index}'] = [create]
+            self.horizon.transaction_operations[transaction_hash] = [clawback, create]
+        created_at = self.end - timedelta(days=3)
+        raw = self.created_after_a_clawback('vote', created_at, f'other-{CHAIN_LENGTH}')
+        self.create('own-vote', '100', self.end - timedelta(days=3))
+        frozen_at = self.end + timedelta(minutes=1)
+
+        self.snapshot([self.raw_vote('own-vote', '100'), raw], frozen_at, freezing_amount=True)
+
+        self.proposal.refresh_from_db()
+        self.assertEqual(self.proposal.votes_frozen_at, frozen_at)
+        self.assertEqual(set(self.saved_votes()), {'own-vote', 'vote'})
+        self.assertEqual(self.saved_votes()['vote'].created_at, created_at.replace(microsecond=0))
+
+    def test_a_balance_whose_create_does_not_directly_follow_the_clawback_is_its_own_origin(self):
+        created_at = self.end - timedelta(days=1)
+        for operation_type in ['begin_sponsoring_future_reserves', 'set_trust_line_flags']:
+            with self.subTest(between=operation_type):
+                LogVote.objects.all().delete()
+                Proposal.objects.filter(pk=self.proposal.pk).update(votes_frozen_at=None)
+                self.proposal.refresh_from_db()
+                self.create(f'earlier-{operation_type}', '100', self.end - timedelta(days=5))
+                raw = self.created_after_a_clawback(
+                    f'vote-{operation_type}', created_at, f'earlier-{operation_type}', between=[operation_type],
+                )
+
+                self.snapshot([raw], self.end + timedelta(minutes=1), freezing_amount=True)
+
+                vote = self.saved_votes()[f'vote-{operation_type}']
+                self.assertEqual(vote.created_at, created_at.replace(microsecond=0))
+                self.assertEqual(vote.original_amount, Decimal('1'))
+
+    def test_a_balance_whose_transaction_horizon_fails_to_return_is_not_a_vote_of_its_own(self):
+        self.create('own-vote', '100', self.end - timedelta(days=3))
+        other = self.sponsored_by_another_account('other', self.end - timedelta(days=1))
+        listed = [self.raw_vote('own-vote', '100'), other]
+
+        with patch.object(_Operations, 'for_transaction', side_effect=ConnectionError('Horizon unavailable')):
+            self.snapshot(listed, self.end - timedelta(hours=1))
+            self.assertNotIn('other', self.saved_votes())
+
+            with self.assertRaises(IncompleteVoteSnapshot):
+                self.snapshot(listed, self.end + timedelta(minutes=1), freezing_amount=True)
+        self.assertNotIn('other', self.saved_votes())
