@@ -6,7 +6,7 @@ from django.conf import settings
 from django.db import transaction
 
 from aqua_governance.governance.asset_tokens import apply_asset_proposal_result_to_token
-from aqua_governance.governance.models import LogVote, Proposal
+from aqua_governance.governance.models import LogVote, Proposal, read_ice_supply_amount
 from aqua_governance.governance.proposal_outcome import ProposalOutcome, as_decimal, get_proposal_outcome
 from aqua_governance.governance.vote_eligibility import eligible_votes
 
@@ -94,15 +94,15 @@ def _update_ice_circulating_supply(proposal: Proposal) -> bool:
         )
         return False
 
-    try:
-        proposal.ice_circulating_supply = float(response.json()['ice_supply_amount'])
-    except (KeyError, TypeError, ValueError):
-        logger.exception(
+    supply = read_ice_supply_amount(response)
+    if supply is None:
+        logger.error(
             'Failed to parse ICE circulating supply payload for proposal %s.',
             proposal.id,
         )
         return False
 
+    proposal.ice_circulating_supply = supply
     return True
 
 

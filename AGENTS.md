@@ -570,7 +570,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 4. **Legacy v1 date cutoff**: `ProposalsView` (v1) hardcodes `created_at__lte=datetime(2022, 4, 15)`. Any proposal created after this date is invisible via the v1 API.
 
-5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request leaves `ice_circulating_supply` at its default, as a non-200 answer does. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
+5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request, a non-200 answer and an answer whose `ice_supply_amount` is not a number the column can store (a boolean, NaN, infinity, 10^13 or more) leave `ice_circulating_supply` at its default; zero and negative numbers are stored (`models.read_ice_supply_amount`, which the final tally uses too). Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
 
 6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since they can change in between.
 
