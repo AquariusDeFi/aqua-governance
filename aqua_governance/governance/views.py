@@ -25,6 +25,8 @@ from aqua_governance.governance.filters import (
     ProposalTypeFilterBackend,
     LogVoteOwnerFilterBackend,
     LogVoteProposalIdFilterBackend,
+    ModelFieldOrderingFilter,
+    NulQueryParamFilterBackend,
     ProposalVoteOwnerFilterBackend,
     apply_vote_owner_queryset_filters,
     build_logvote_prefetch,
@@ -79,6 +81,7 @@ class ProposalsView(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     serializer_class = ProposalListSerializer
     pagination_class = CustomPageNumberPagination
     filter_backends = (
+        NulQueryParamFilterBackend,
         OrderingFilter,
         ProposalTypeFilterBackend,
     )
@@ -103,6 +106,7 @@ class LogVoteView(ListModelMixin, GenericViewSet):
     serializer_class = LogVoteSerializer
     pagination_class = CustomPageNumberPagination
     filter_backends = (
+        NulQueryParamFilterBackend,
         OrderingFilter,
         LogVoteOwnerFilterBackend,
         LogVoteProposalIdFilterBackend,
@@ -123,7 +127,8 @@ class ProposalViewSet(
     serializer_class = serializers_v2.ProposalDetailSerializer
     pagination_class = CustomPageNumberPagination
     filter_backends = (
-        OrderingFilter,
+        NulQueryParamFilterBackend,
+        ModelFieldOrderingFilter,
         ProposalStatusFilterBackend,
         ProposalOwnerFilterBackend,
         ProposalTypeFilterBackend,
@@ -232,6 +237,19 @@ class ProposalViewSet(
                         'end_at': proposal.new_end_at,
                     },
                     'conflict': result.get('conflict'),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        if result and result.get('outcome') == 'voting_window_too_short':
+            return Response(
+                data={
+                    'detail': 'The selected queue slot no longer leaves the minimum voting duration.',
+                    'code': 'proposal_voting_window_too_short',
+                    'selected_slot': {
+                        'start_at': proposal.new_start_at,
+                        'end_at': proposal.new_end_at,
+                    },
+                    'min_voting_duration_days': result.get('min_voting_duration_days'),
                 },
                 status=status.HTTP_409_CONFLICT,
             )

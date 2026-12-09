@@ -254,6 +254,7 @@ class ProposalTimeQueueTests(TestCase):
             proposal_type=Proposal.PROPOSAL_TYPE_GENERAL,
             transaction_hash='d' * 64,
         )
+        Proposal.objects.filter(id=proposal.id).update(last_updated_at=timezone.now() - timedelta(days=8))
 
         serializer = SubmitSerializer(
             proposal,

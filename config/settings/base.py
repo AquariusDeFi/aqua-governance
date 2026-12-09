@@ -180,6 +180,13 @@ REST_FRAMEWORK = {
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
     ],
+    'DEFAULT_PARSER_CLASSES': [
+        'aqua_governance.governance.request_parsers.NestingLimitedJSONParser',
+        'rest_framework.parsers.FormParser',
+        'rest_framework.parsers.MultiPartParser',
+    ],
+    # The API is public and reads no credentials; the admin authenticates through Django's own session middleware.
+    'DEFAULT_AUTHENTICATION_CLASSES': [],
 }
 
 # CORS headers settings
@@ -230,6 +237,8 @@ PROPOSAL_LEGACY_MEMO_ACCEPTED = env.bool('PROPOSAL_LEGACY_MEMO_ACCEPTED', defaul
 PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT = timedelta(
     hours=env.int('PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS', default=24),
 )
+# How many unpaid drafts one run of the payment sweep asks Horizon about, newest first.
+PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS = env.int('PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS', default=100)
 
 EXPIRED_TIME = timedelta(days=env.int('EXPIRED_TIME_DAYS', default=30))
 DISCUSSION_TIME = timedelta(days=env.int('DISCUSSION_TIME_DAYS', default=7))

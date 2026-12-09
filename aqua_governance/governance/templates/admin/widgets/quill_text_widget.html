@@ -2,10 +2,14 @@
 <div class="xLargeTextField django-quill-widget-container">
     <div id="quill-{{ id }}" class="django-quill-widget" data-config="{{ config }}" data-type="django-quill"></div>
     <input id="quill-input-{{ id }}" name="{{ name }}" type="hidden">
+    {{ config_data|json_script:config_element_id }}
+    {{ html|json_script:html_element_id }}
     <script>
         (function () {
-            var wrapper = new QuillWrapper('quill-{{ id }}', 'quill-input-{{ id }}', JSON.parse('{{ config|safe }}'));
-            wrapper.quill.clipboard.dangerouslyPasteHTML(0, {{quill.json_string|safe}}['html'])
+            var config = JSON.parse(document.getElementById('{{ config_element_id }}').textContent);
+            var html = JSON.parse(document.getElementById('{{ html_element_id }}').textContent);
+            var wrapper = new QuillWrapper('quill-{{ id }}', 'quill-input-{{ id }}', config);
+            wrapper.quill.clipboard.dangerouslyPasteHTML(0, html)
 
         })();
     </script>

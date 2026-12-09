@@ -43,7 +43,7 @@ class LateVoteTests(TestCase):
         Proposal.objects.filter(pk=self.proposal.pk).update(end_at=self.end, proposal_status=Proposal.VOTED)
         self.proposal.refresh_from_db()
 
-    def raw_vote(self, balance_id='new', service=False):
+    def raw_vote(self, balance_id='new', service=False, proposal=None):
         return {
             'id': balance_id,
             'asset': f'{settings.GDICE_ASSET_CODE}:{settings.GDICE_ASSET_ISSUER}',
@@ -52,6 +52,9 @@ class LateVoteTests(TestCase):
             'claimants': [{
                 'destination': DEFAULT_PROPOSED_BY,
                 'predicate': {'not': {'abs_before': (self.end + timedelta(days=1)).isoformat()}},
+            }, {
+                'destination': (proposal or self.proposal).vote_for_issuer,
+                'predicate': {'not': {'unconditional': True}},
             }],
             'last_modified_time': (self.end + timedelta(hours=1)).isoformat(),
             '_links': {'transactions': {'href': 'https://example.com/transactions'}},
@@ -199,12 +202,13 @@ class LateVoteTests(TestCase):
         for asset in [
             f'SPAM:{settings.GDICE_ASSET_ISSUER}',
             f'{settings.GDICE_ASSET_CODE}:{DEFAULT_PROPOSED_BY}',
+            f'{settings.AQUA_ASSET_CODE}:{settings.AQUA_ASSET_ISSUER}',
         ]:
             with self.subTest(asset=asset):
                 proposal = make_asset_proposal()
                 Proposal.objects.filter(pk=proposal.pk).update(end_at=self.end, proposal_status=Proposal.VOTED)
                 proposal.refresh_from_db()
-                raw = self.raw_vote(service=True)
+                raw = self.raw_vote(service=True, proposal=proposal)
                 raw['asset'] = asset
                 raw['claimants'][0]['predicate']['not']['abs_before'] = str(get_expected_unlock_timestamp(proposal))
                 with patch(f'{INDEXING}.load_all_records', side_effect=[[raw], [], []]), patch(
@@ -221,7 +225,6 @@ class LateVoteTests(TestCase):
 
     def test_supported_sponsored_assets_with_unknown_origin_still_hold_finalization(self):
         for asset in [
-            f'{settings.AQUA_ASSET_CODE}:{settings.AQUA_ASSET_ISSUER}',
             f'{settings.GOVERNANCE_ICE_ASSET_CODE}:{settings.GOVERNANCE_ICE_ASSET_ISSUER}',
             f'{settings.GDICE_ASSET_CODE}:{settings.GDICE_ASSET_ISSUER}',
         ]:
@@ -229,7 +232,7 @@ class LateVoteTests(TestCase):
                 proposal = make_asset_proposal()
                 Proposal.objects.filter(pk=proposal.pk).update(end_at=self.end, proposal_status=Proposal.VOTED)
                 proposal.refresh_from_db()
-                raw = self.raw_vote(service=True)
+                raw = self.raw_vote(service=True, proposal=proposal)
                 raw['asset'] = asset
                 raw['claimants'][0]['predicate']['not']['abs_before'] = str(get_expected_unlock_timestamp(proposal))
                 with patch(f'{INDEXING}.load_all_records', side_effect=[[raw], [], []]), patch(

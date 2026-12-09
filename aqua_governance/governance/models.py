@@ -240,6 +240,8 @@ class Proposal(AssetProposalInfo):
     onchain_execution_started_at = models.DateTimeField(null=True, blank=True)
     onchain_execution_submitted_at = models.DateTimeField(null=True, blank=True)
     onchain_execution_poll_count = models.PositiveIntegerField(default=0)
+    # Set by the final vote snapshot that froze voted_amount; results are not final before it.
+    votes_frozen_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     def __str__(self):
         return str(self.id)
@@ -334,8 +336,12 @@ class Proposal(AssetProposalInfo):
         if not self.pk:
             # AQUA voting is deprecated: keep denominator based on ICE only for new proposals.
             self.aqua_circulating_supply = 0
-            response = requests.get(settings.ICE_CIRCULATING_URL)
-            if response.status_code == 200:
+            # A failed request leaves the default, like a non-200 answer; the final tally fetches the supply again.
+            try:
+                response = requests.get(settings.ICE_CIRCULATING_URL, timeout=10)
+            except requests.RequestException:
+                response = None
+            if response is not None and response.status_code == 200:
                 self.ice_circulating_supply = float(response.json()['ice_supply_amount'])
 
         super(Proposal, self).save(force_insert, force_update, using, update_fields)

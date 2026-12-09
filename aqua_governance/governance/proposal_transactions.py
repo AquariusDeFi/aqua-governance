@@ -46,7 +46,7 @@ from aqua_governance.governance.proposal_constants import (
     CONSUMED_TRANSACTION_PURPOSE_SUBMIT,
     CONSUMED_TRANSACTION_PURPOSE_UPDATE,
 )
-from aqua_governance.governance.proposal_queue import validate_weekly_queue_slot
+from aqua_governance.governance.proposal_queue import validate_minimum_voting_duration, validate_weekly_queue_slot
 from aqua_governance.governance.proposal_queue_slots import find_queue_slot_conflict, sync_proposal_queue_slot
 from aqua_governance.governance.transitions import CreateTransition, SubmitTransition, UpdateTransition
 from aqua_governance.utils.payments import REASON_TRANSACTION_NOT_FOUND, verify_payment
@@ -154,10 +154,14 @@ def _persist_retryable_verdict(proposal, *, expected_action, status, not_found):
 
 
 def _terminal_create_fields(proposal, expected_action):
-    """A rejected creation is retired: the row leaves the sweep and the public lists."""
+    """A rejected creation is retired: the row leaves the sweep and the public lists.
+
+    Its hash column is cleared, so the hash can be staged again on any proposal; the
+    rejection marker keeps the hash.
+    """
     if expected_action != proposal.TO_CREATE:
         return {}
-    return {'draft': False, 'action': proposal.NONE, 'hide': True}
+    return {'draft': False, 'action': proposal.NONE, 'hide': True, 'transaction_hash': None}
 
 
 def _claim_hashes(result, transaction_hash):
@@ -541,6 +545,20 @@ def _check_submit_transaction(proposal):
                 'payment_status': status,
             }
 
+        min_voting_duration_days = _min_voting_duration_days(locked_proposal)
+        try:
+            validate_minimum_voting_duration(new_start_at, new_end_at, now=now, min_days=min_voting_duration_days)
+        except ValidationError as exc:
+            _mark_submit_retry_state(locked_proposal, status)
+            _log_invalid_submit_window(locked_proposal, transition, status, exc)
+            proposal.refresh_from_db()
+            return {
+                'outcome': 'voting_window_too_short',
+                'payment_status': status,
+                'errors': _validation_error_details(exc),
+                'min_voting_duration_days': min_voting_duration_days,
+            }
+
         asset_conflict = find_active_asset_proposal_conflict(proposal=locked_proposal)
         if asset_conflict is not None:
             _mark_submit_retry_state(locked_proposal, status)
@@ -674,11 +692,15 @@ def _apply_asset_create_transaction(proposal, transition, result):
             if status == proposal.FINE:
                 asset_conflict = find_active_asset_proposal_conflict(proposal=locked_proposal)
                 if asset_conflict is not None:
-                    # A found payment stops the not-found clock, so the sweep keeps retrying
-                    # until the conflicting proposal is done.
+                    # A found payment stops the not-found clock and renews the draft's
+                    # waiting time, so the sweep keeps retrying until the conflicting
+                    # proposal is done.
                     locked_proposal.payment_status = status
                     locked_proposal.payment_not_found_since = None
-                    locked_proposal.save(update_fields=['payment_status', 'payment_not_found_since'])
+                    locked_proposal.last_updated_at = timezone.now()
+                    locked_proposal.save(
+                        update_fields=['payment_status', 'payment_not_found_since', 'last_updated_at'],
+                    )
                     proposal.refresh_from_db()
                     return {
                         'outcome': 'asset_proposal_conflict',
@@ -692,6 +714,7 @@ def _apply_asset_create_transaction(proposal, transition, result):
             locked_proposal.last_updated_at = timezone.now()
             if status != proposal.FINE:
                 locked_proposal.hide = True
+                locked_proposal.transaction_hash = None
                 # The same (proposal, hash) dedup the conditional UPDATE gives the other
                 # three paths: this one writes under the row lock instead, so the gate has
                 # to be read here rather than inferred from an updated row count.
@@ -779,6 +802,12 @@ def _mark_submit_retry_state(proposal, status):
     )
     proposal.payment_status = status
     proposal.payment_not_found_since = None
+
+
+def _min_voting_duration_days(proposal):
+    if proposal.is_asset_proposal:
+        return settings.ASSET_MIN_VOTING_DURATION_DAYS
+    return settings.DEFAULT_MIN_VOTING_DURATION_DAYS
 
 
 def _resolve_submit_proposal_status(source_proposal, transition, now):

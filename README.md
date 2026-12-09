@@ -132,6 +132,4 @@ aqua_governance/
 - [`AGENTS.md`](./AGENTS.md) — operating manual and conventions for contributors
   and AI agents (architecture, lifecycle, tasks, models, gotchas). `CLAUDE.md`
   points to the same file.
-- Deeper design notes live in the team's internal knowledge base (ask the
-  Aquarius team for access).
 - Discussion: Aquarius Discord `#governance-voting` — <https://discord.gg/sgzFscHp4C>.

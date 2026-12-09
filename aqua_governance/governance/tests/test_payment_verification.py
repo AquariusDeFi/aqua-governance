@@ -286,12 +286,13 @@ class ProposalTransactionPaymentAmountTests(TestCase):
     @patch(VERIFY_PAYMENT, side_effect=verifies(Proposal.BAD_MEMO))
     def test_create_path_uses_create_or_update_payment_amount(self, mock_verify_payment):
         proposal = self._proposal(action=Proposal.TO_CREATE)
+        transaction_hash = proposal.transaction_hash
 
         proposal_transactions.check_transaction(proposal)
 
         self._assert_asked_about(
             mock_verify_payment,
-            transaction_hash=proposal.transaction_hash,
+            transaction_hash=transaction_hash,
             purpose=PURPOSE_CREATE,
             payment_amount=settings.PROPOSAL_CREATE_OR_UPDATE_COST,
         )

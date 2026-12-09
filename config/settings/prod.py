@@ -14,6 +14,10 @@ ALLOWED_HOSTS = env.list('ALLOWED_HOSTS')
 
 SECRET_KEY = env('SECRET_KEY')
 
+# The service is served over HTTPS only, so the admin's session and CSRF cookies are never sent over plain HTTP.
+SESSION_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = True
+
 
 # Database
 # https://docs.djangoproject.com/en/1.9/ref/settings/#databases
