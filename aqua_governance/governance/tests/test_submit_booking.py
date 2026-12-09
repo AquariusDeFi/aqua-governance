@@ -46,6 +46,7 @@ class SubmitBookingFlowTests(TestCase):
     @patch('aqua_governance.governance.serializers_v2.inspect_envelope', return_value=Proposal.FINE)
     def test_submit_serializer_stages_public_start_and_end_without_booking_slot(self, _mock_check_xdr):
         proposal = self._proposal()
+        Proposal.objects.filter(id=proposal.id).update(last_updated_at=timezone.now() - timedelta(days=8))
         start_at, end_at = self._week_slot(weeks_ahead=1)
 
         serializer = SubmitSerializer(

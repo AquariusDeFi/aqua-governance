@@ -119,6 +119,75 @@ class FinalSnapshotRecoveryTests(TestCase):
         self.assertEqual(proposal.votes_frozen_at, frozen_at)
         self.assertEqual(proposal.vote_for_result, Decimal('100'))
 
+    def frozen_general(self, frozen_ago, vote_for_result):
+        proposal = self.make_voted(
+            factory=make_general_proposal,
+            ended_ago=frozen_ago,
+            votes_frozen_at=timezone.now() - frozen_ago,
+            vote_for_result=vote_for_result,
+        )
+        LogVote.objects.create(
+            proposal=proposal, claimable_balance_id='a', key='key', vote_choice=LogVote.VOTE_FOR,
+            created_at=proposal.end_at - timedelta(days=1), amount=Decimal('100'), original_amount=Decimal('100'),
+            voted_amount=Decimal('100'), account_issuer=DEFAULT_PROPOSED_BY, asset_code=settings.GDICE_ASSET_CODE,
+        )
+        return proposal
+
+    def retry_task(self):
+        with patch(f'{TASKS}.task_update_proposal_results.delay'), patch(
+            f'{FINALIZATION}._update_ice_circulating_supply', return_value=True,
+        ):
+            task_retry_failed_onchain_executions()
+
+    def test_frozen_general_proposal_without_saved_results_gets_them_from_the_retry_task(self):
+        proposal = self.frozen_general(timedelta(minutes=20), vote_for_result=Decimal('0'))
+
+        with patch(f'{TASKS}.logger') as task_logger:
+            self.retry_task()
+
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.vote_for_result, Decimal('100'))
+        self.assertIn(proposal.pk, task_logger.warning.call_args.args)
+
+    def test_frozen_general_proposal_with_saved_results_is_left_alone(self):
+        self.frozen_general(timedelta(minutes=20), vote_for_result=Decimal('100'))
+
+        with patch(f'{TASKS}.update_proposal_final_results') as finalize:
+            self.retry_task()
+
+        finalize.assert_not_called()
+
+    def test_general_results_are_saved_only_from_15_minutes_to_a_day_after_the_freeze(self):
+        for frozen_ago in (timedelta(minutes=5), timedelta(hours=25)):
+            with self.subTest(frozen_ago=frozen_ago):
+                proposal = self.frozen_general(frozen_ago, vote_for_result=Decimal('0'))
+
+                self.retry_task()
+
+                proposal.refresh_from_db()
+                self.assertEqual(proposal.vote_for_result, Decimal('0'))
+                LogVote.objects.filter(proposal=proposal).delete()
+
+    def test_an_error_saving_general_results_does_not_stop_the_asset_retries(self):
+        general = self.frozen_general(timedelta(minutes=20), vote_for_result=Decimal('0'))
+        asset = self.make_voted(
+            votes_frozen_at=timezone.now() - timedelta(minutes=19),
+            onchain_execution_status=Proposal.ONCHAIN_EXECUTION_FAILED,
+        )
+        finalized = []
+
+        def finalize(proposal_id):
+            if proposal_id == general.pk:
+                raise RuntimeError('results could not be saved')
+            finalized.append(proposal_id)
+
+        with patch(f'{TASKS}.update_proposal_final_results', side_effect=finalize), patch(
+            f'{TASKS}.task_update_proposal_results.delay',
+        ), self.assertLogs(TASKS, level='ERROR'):
+            task_retry_failed_onchain_executions()
+
+        self.assertEqual(finalized, [asset.pk])
+
     def test_finalization_without_frozen_votes_warns(self):
         proposal = self.make_voted()
 

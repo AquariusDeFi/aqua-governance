@@ -1,7 +1,8 @@
 from django.conf import settings
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import serializers
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.validators import UniqueValidator
 
 from aqua_governance.governance.asset_payload import validate_asset_payload
@@ -111,6 +112,15 @@ def _reject_hash_already_seen(value, *, other_column):
         raise ValidationError('This transaction has already been used for a proposal transition.')
 
     return value
+
+
+def _is_open_for_staging(proposal) -> bool:
+    """Whether a staging write may change ``proposal``, read under its row lock.
+
+    The same conditions the view applies when it selects the proposal, applied to the
+    locked row.
+    """
+    return proposal.proposal_status == Proposal.DISCUSSION and not proposal.draft and not proposal.hide
 
 
 def _reject_unusable_account(value):
@@ -341,7 +351,7 @@ class ProposalCreateSerializer(serializers.ModelSerializer):
     text = QuillField()
     title = serializers.CharField(max_length=256, trim_whitespace=False)
     transaction_hash = TransactionHashField(required=True, validators=[_hash_unique_validator()])
-    discord_username = serializers.CharField(required=True, allow_null=True)
+    discord_username = serializers.CharField(required=True, allow_null=True, max_length=64)
     payment_verification_status = serializers.SerializerMethodField()
 
     class Meta:
@@ -460,7 +470,7 @@ class AssetProposalCreateSerializer(serializers.ModelSerializer):
     text = QuillField()
     title = serializers.CharField(max_length=256, trim_whitespace=False)
     transaction_hash = TransactionHashField(required=True, validators=[_hash_unique_validator()])
-    discord_username = serializers.CharField(required=True, allow_null=True)
+    discord_username = serializers.CharField(required=True, allow_null=True, max_length=64)
 
     def get_payment_verification_status(self, obj):
         return obj.payment_verification_status
@@ -689,7 +699,12 @@ class ProposalUpdateSerializer(serializers.ModelSerializer):  # think about join
         # normal recovery from a memo or payer mismatch.  The not-found clock restarts too.
         validated_data["payment_check_rejected_hash"] = None
         validated_data["payment_not_found_since"] = None
-        return super().update(instance, validated_data)
+
+        with transaction.atomic():
+            locked_instance = Proposal.objects.select_for_update().get(id=instance.id)
+            if not _is_open_for_staging(locked_instance):
+                raise NotFound()
+            return super().update(locked_instance, validated_data)
 
 
 class SubmitSerializer(serializers.ModelSerializer):
@@ -848,6 +863,12 @@ class SubmitSerializer(serializers.ModelSerializer):
         with transaction.atomic():
             acquire_proposal_transition_lock()
             locked_instance = Proposal.objects.select_for_update().get(id=instance.id)
+            discussed = (
+                locked_instance.action == Proposal.TO_SUBMIT
+                or locked_instance.last_updated_at <= timezone.now() - settings.DISCUSSION_TIME
+            )
+            if not _is_open_for_staging(locked_instance) or not discussed:
+                raise NotFound()
             if locked_instance.is_asset_proposal:
                 conflict = find_active_asset_proposal_conflict(proposal=locked_instance)
                 if conflict is not None:
