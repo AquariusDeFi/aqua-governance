@@ -1,7 +1,8 @@
 """Malformed query parameters and over-long fields get a 400; unknown ordering names are ignored.
 
 A page size above the cap is served at the cap, and a JSON body nested too deeply is a 400.
-So is a lone surrogate in a text field.  The API reads no Basic or session credentials.
+So are a lone surrogate in a text field and a queue slot that ends after the last
+representable date.  The API reads no Basic or session credentials.
 """
 import json
 from datetime import timedelta
@@ -258,3 +259,23 @@ class QueryParamErrorTests(TestCase):
 
                 self.assertEqual(response.status_code, 400)
                 self.assertIn(field, response.json())
+
+    def test_a_queue_slot_at_the_end_of_the_calendar_is_a_400(self):
+        proposal = make_general_proposal(transaction_hash=distinct_hash(5600))
+        Proposal.objects.filter(id=proposal.id).update(last_updated_at=timezone.now() - timedelta(days=30))
+
+        with patch(INSPECT_ENVELOPE, return_value=Proposal.FINE), patch(OWNER_CHECK):
+            response = self.client.post(
+                '/api/proposal/{0}/submit/'.format(proposal.id),
+                {
+                    # The last Monday of year 9999; its week ends after the last representable date.
+                    'start_at': '9999-12-27T00:00:00Z',
+                    'end_at': '9999-12-31T23:59:59Z',
+                    'new_envelope_xdr': 'submit-xdr',
+                    'new_transaction_hash': distinct_hash(5610),
+                },
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('end_at', response.json())

@@ -53,9 +53,10 @@ def has_exact_weekly_range(start_at: datetime | None, end_at: datetime | None) -
     if start_at_utc is None or end_at_utc is None:
         return False
 
+    # Compared as a length, so a slot that would end after datetime.max is refused, not an overflow.
     return (
         is_utc_monday_start(start_at_utc)
-        and end_at_utc == start_at_utc + QUEUE_SLOT_DURATION - QUEUE_SLOT_END_INCLUSIVE_OFFSET
+        and end_at_utc - start_at_utc == QUEUE_SLOT_DURATION - QUEUE_SLOT_END_INCLUSIVE_OFFSET
     )
 
 
