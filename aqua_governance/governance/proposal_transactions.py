@@ -46,7 +46,7 @@ from aqua_governance.governance.proposal_constants import (
     CONSUMED_TRANSACTION_PURPOSE_SUBMIT,
     CONSUMED_TRANSACTION_PURPOSE_UPDATE,
 )
-from aqua_governance.governance.proposal_queue import validate_weekly_queue_slot
+from aqua_governance.governance.proposal_queue import validate_minimum_voting_duration, validate_weekly_queue_slot
 from aqua_governance.governance.proposal_queue_slots import find_queue_slot_conflict, sync_proposal_queue_slot
 from aqua_governance.governance.transitions import CreateTransition, SubmitTransition, UpdateTransition
 from aqua_governance.utils.payments import REASON_TRANSACTION_NOT_FOUND, verify_payment
@@ -545,6 +545,20 @@ def _check_submit_transaction(proposal):
                 'payment_status': status,
             }
 
+        min_voting_duration_days = _min_voting_duration_days(locked_proposal)
+        try:
+            validate_minimum_voting_duration(new_start_at, new_end_at, now=now, min_days=min_voting_duration_days)
+        except ValidationError as exc:
+            _mark_submit_retry_state(locked_proposal, status)
+            _log_invalid_submit_window(locked_proposal, transition, status, exc)
+            proposal.refresh_from_db()
+            return {
+                'outcome': 'voting_window_too_short',
+                'payment_status': status,
+                'errors': _validation_error_details(exc),
+                'min_voting_duration_days': min_voting_duration_days,
+            }
+
         asset_conflict = find_active_asset_proposal_conflict(proposal=locked_proposal)
         if asset_conflict is not None:
             _mark_submit_retry_state(locked_proposal, status)
@@ -784,6 +798,12 @@ def _mark_submit_retry_state(proposal, status):
     )
     proposal.payment_status = status
     proposal.payment_not_found_since = None
+
+
+def _min_voting_duration_days(proposal):
+    if proposal.is_asset_proposal:
+        return settings.ASSET_MIN_VOTING_DURATION_DAYS
+    return settings.DEFAULT_MIN_VOTING_DURATION_DAYS
 
 
 def _resolve_submit_proposal_status(source_proposal, transition, now):

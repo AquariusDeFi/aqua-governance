@@ -3,18 +3,18 @@ from datetime import timezone as datetime_timezone
 from unittest.mock import patch
 
 from django.db import IntegrityError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from rest_framework.test import APIClient
 
 from aqua_governance.governance import proposal_transactions
-from aqua_governance.governance.models import Proposal, ProposalQueueSlot
+from aqua_governance.governance.models import ConsumedTransaction, Proposal, ProposalQueueSlot
 from aqua_governance.governance.proposal_queue import get_queue_week_start
 from aqua_governance.governance.proposal_queue_slots import QueueSlotConflict
 from aqua_governance.governance.serializers_v2 import SubmitSerializer
 from aqua_governance.governance.tests._factories import make_asset_proposal_raw, patch_ice_circulating_supply
-from aqua_governance.governance.tests._promotions import VERIFY_PAYMENT, verdict, verifies
+from aqua_governance.governance.tests._promotions import ALERT, VERIFY_PAYMENT, verdict, verifies
 
 
 UTC = datetime_timezone.utc
@@ -278,6 +278,7 @@ class SubmitBookingFlowTests(TestCase):
                 )
                 self.assertFalse(ProposalQueueSlot.objects.filter(proposal=ghost).exists())
 
+    @override_settings(DEFAULT_MIN_VOTING_DURATION_DAYS=0)
     @patch(VERIFY_PAYMENT, side_effect=verifies())
     def test_confirmed_submit_starts_voting_when_slot_is_already_active(self, _mock_verify_payment):
         start_at, end_at = self._week_slot(weeks_ahead=0)
@@ -637,3 +638,84 @@ class SubmitBookingFlowTests(TestCase):
         self.assertIn('conflicting_proposal_id', set_extra_keys)
         self.assertIn('conflicting_proposal_status', set_extra_keys)
         mock_sentry.capture_message.assert_called_once()
+
+
+@patch(VERIFY_PAYMENT, side_effect=verifies())
+@patch('aqua_governance.governance.proposal_transactions.timezone.now')
+class MinimumVotingDurationTests(TestCase):
+    START_AT = datetime(2026, 7, 13, 0, 0, 0, tzinfo=UTC)
+    END_AT = datetime(2026, 7, 19, 23, 59, 59, tzinfo=UTC)
+
+    def setUp(self):
+        super().setUp()
+        self.ice_supply_patcher = patch_ice_circulating_supply()
+        self.ice_supply_patcher.start()
+        self.addCleanup(self.ice_supply_patcher.stop)
+
+    def _staged_submit(self, proposal_type=Proposal.PROPOSAL_TYPE_GENERAL, index=1):
+        return make_asset_proposal_raw(
+            proposal_type=proposal_type,
+            proposal_status=Proposal.DISCUSSION,
+            draft=False,
+            action=Proposal.TO_SUBMIT,
+            transaction_hash='{0:064x}'.format(index),
+            new_start_at=self.START_AT,
+            new_end_at=self.END_AT,
+            new_envelope_xdr='submit-xdr',
+            new_transaction_hash='{0:064x}'.format(index + 1),
+        )
+
+    def assert_not_applied(self, proposal, result):
+        proposal.refresh_from_db()
+        self.assertEqual(result['outcome'], 'voting_window_too_short')
+        self.assertEqual(result['payment_status'], Proposal.FINE)
+        self.assertEqual(proposal.proposal_status, Proposal.DISCUSSION)
+        self.assertEqual(proposal.action, Proposal.TO_SUBMIT)
+        self.assertEqual(proposal.new_start_at, self.START_AT)
+        self.assertIsNone(proposal.start_at)
+        self.assertFalse(ProposalQueueSlot.objects.filter(proposal=proposal).exists())
+        self.assertFalse(ConsumedTransaction.objects.filter(transaction_hash=proposal.new_transaction_hash).exists())
+
+    def test_a_submit_confirmed_in_the_last_minute_of_its_slot_is_not_applied(self, mock_now, _mock_verify):
+        mock_now.return_value = self.END_AT - timedelta(seconds=59)
+        proposal = self._staged_submit()
+
+        with patch(ALERT) as mock_alert:
+            result = proposal_transactions.check_transaction(proposal)
+
+        self.assert_not_applied(proposal, result)
+        mock_alert.assert_called_once()
+
+    def test_a_submit_confirmed_after_its_slot_started_is_not_applied_at_the_default_minimum(
+        self, mock_now, _mock_verify,
+    ):
+        mock_now.return_value = self.START_AT + timedelta(seconds=1)
+        proposal = self._staged_submit()
+
+        with patch(ALERT):
+            result = proposal_transactions.check_transaction(proposal)
+
+        self.assert_not_applied(proposal, result)
+
+    def test_a_submit_confirmed_when_its_slot_starts_is_applied(self, mock_now, _mock_verify):
+        mock_now.return_value = self.START_AT
+        proposal = self._staged_submit()
+
+        result = proposal_transactions.check_transaction(proposal)
+
+        proposal.refresh_from_db()
+        self.assertEqual(result['outcome'], 'booked')
+        self.assertEqual(proposal.proposal_status, Proposal.VOTING)
+
+    @override_settings(DEFAULT_MIN_VOTING_DURATION_DAYS=6, ASSET_MIN_VOTING_DURATION_DAYS=7)
+    def test_each_proposal_type_uses_its_own_minimum(self, mock_now, _mock_verify):
+        mock_now.return_value = self.START_AT + timedelta(days=1) - timedelta(seconds=1)
+        general = self._staged_submit()
+        asset = self._staged_submit(proposal_type=Proposal.PROPOSAL_TYPE_ADD_ASSET, index=3)
+
+        with patch(ALERT):
+            general_result = proposal_transactions.check_transaction(general)
+            asset_result = proposal_transactions.check_transaction(asset)
+
+        self.assertEqual(general_result['outcome'], 'booked')
+        self.assert_not_applied(asset, asset_result)
