@@ -121,7 +121,6 @@ aqua_governance/
     parser.py         # Claimable-balance → LogVote parsing, vote-key generation
     onchain_hooks/, onchain_actions.py  # Soroban asset-registry execution
     proposal_queue*.py      # Weekly voting-slot booking
-    receivers.py      # post_save signal → ETA-scheduled status task
     tests/            # Django TestCase suite
   taskapp/            # Celery app + beat schedule
   utils/              # Stellar/Horizon helpers, payment verification

@@ -1,5 +1,9 @@
+import logging
+from contextlib import contextmanager
+from functools import lru_cache
+
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound, ValidationError
@@ -27,6 +31,10 @@ from aqua_governance.governance.serializer_fields import QuillField, Transaction
 from aqua_governance.governance.serializers import HistoryProposalSerializer, LogVoteSerializer
 from aqua_governance.utils.memo import PURPOSE_CREATE, PURPOSE_SUBMIT, PURPOSE_UPDATE, build_memo_expectation
 from aqua_governance.utils.payments import inspect_envelope, normalize_account_id
+
+logger = logging.getLogger(__name__)
+# PostgreSQL's SQLSTATE for a unique violation.
+UNIQUE_VIOLATION = '23505'
 
 # ---------------------------------------------------------------------------
 # Asset field constants (shared by validation helpers)
@@ -89,6 +97,43 @@ def _hash_unique_validator():
     PostgreSQL compares ``varchar`` case-sensitively.
     """
     return UniqueValidator(queryset=Proposal.objects.all(), lookup='iexact')
+
+
+@contextmanager
+def _hash_staged_meanwhile_is_a_400(field_name):
+    """The 400 of the uniqueness check, for the same hash written to ``field_name`` after it ran.
+
+    The check is a read, so two requests carrying the same hash can both pass it; the
+    second write then breaks the unique constraint of the column.  Only that violation is
+    answered with the 400; any other integrity error of the write is raised as it is.
+    """
+    try:
+        with transaction.atomic():
+            yield
+    except IntegrityError as error:
+        if not _is_unique_violation_of(error, field_name):
+            raise
+        logger.warning('Staging write refused: %s is already held by another proposal.', field_name)
+        raise ValidationError({field_name: 'This transaction is already staged on another proposal.'})
+
+
+def _is_unique_violation_of(error, field_name):
+    cause = error.__cause__
+    if getattr(cause, 'pgcode', None) != UNIQUE_VIOLATION:
+        return False
+    return getattr(cause.diag, 'constraint_name', None) in _unique_constraint_names(field_name)
+
+
+@lru_cache(maxsize=None)
+def _unique_constraint_names(field_name):
+    """The names of the unique constraints on exactly the column of ``field_name``."""
+    column = Proposal._meta.get_field(field_name).column
+    with connection.cursor() as cursor:
+        constraints = connection.introspection.get_constraints(cursor, Proposal._meta.db_table)
+    return frozenset(
+        name for name, constraint in constraints.items()
+        if constraint['unique'] and constraint['columns'] == [column]
+    )
 
 
 def _reject_hash_already_seen(value, *, other_column):
@@ -344,6 +389,27 @@ class ProposalDetailSerializer(serializers.ModelSerializer):
         return obj.payment_verification_status
 
 
+# The fields of ProposalDetailSerializer that carry what a proposal says or who wrote it, and
+# the value each takes in an answer about a row the public endpoints do not serve.  The other
+# fields describe the state of the payment and of the vote, and keep their values.
+UNPUBLISHED_CONTENT_EMPTY_VALUES = {
+    'proposed_by': '',
+    'title': '',
+    'text': '',
+    'discord_channel_url': None,
+    'discord_channel_name': None,
+    'discord_username': None,
+    'history_proposal': [],
+    'onchain_action_args': [],
+    **dict.fromkeys(ASSET_FIELDS, None),
+}
+
+
+def without_unpublished_content(data):
+    """A ProposalDetailSerializer answer with every content field empty and every key kept."""
+    return {**data, **UNPUBLISHED_CONTENT_EMPTY_VALUES}
+
+
 # ---------------------------------------------------------------------------
 # Create serializer — GENERAL only
 # ---------------------------------------------------------------------------
@@ -459,7 +525,8 @@ class ProposalCreateSerializer(serializers.ModelSerializer):
         )
         validated_data["payment_status"] = status
 
-        return super().create(validated_data)
+        with _hash_staged_meanwhile_is_a_400('transaction_hash'):
+            return super().create(validated_data)
 
 
 # ---------------------------------------------------------------------------
@@ -597,7 +664,8 @@ class AssetProposalCreateSerializer(serializers.ModelSerializer):
                 asset_contract_address=None,
             )
 
-        return super().create(validated_data)
+        with _hash_staged_meanwhile_is_a_400('transaction_hash'):
+            return super().create(validated_data)
 
 
 # ---------------------------------------------------------------------------
@@ -699,12 +767,14 @@ class ProposalUpdateSerializer(serializers.ModelSerializer):  # think about join
         # normal recovery from a memo or payer mismatch.  The not-found clock restarts too.
         validated_data["payment_check_rejected_hash"] = None
         validated_data["payment_not_found_since"] = None
+        validated_data["payment_retry_alerted"] = None
 
         with transaction.atomic():
             locked_instance = Proposal.objects.select_for_update().get(id=instance.id)
             if not _is_open_for_staging(locked_instance):
                 raise NotFound()
-            return super().update(locked_instance, validated_data)
+            with _hash_staged_meanwhile_is_a_400('new_transaction_hash'):
+                return super().update(locked_instance, validated_data)
 
 
 class SubmitSerializer(serializers.ModelSerializer):
@@ -859,6 +929,7 @@ class SubmitSerializer(serializers.ModelSerializer):
         # normal recovery from a memo or payer mismatch.  The not-found clock restarts too.
         validated_data["payment_check_rejected_hash"] = None
         validated_data["payment_not_found_since"] = None
+        validated_data["payment_retry_alerted"] = None
 
         with transaction.atomic():
             acquire_proposal_transition_lock()
@@ -879,7 +950,8 @@ class SubmitSerializer(serializers.ModelSerializer):
                 locked_instance.id,
             ):
                 raise self._queue_slot_conflict_error()
-            return super().update(locked_instance, validated_data)
+            with _hash_staged_meanwhile_is_a_400('new_transaction_hash'):
+                return super().update(locked_instance, validated_data)
 
 
 # ---------------------------------------------------------------------------

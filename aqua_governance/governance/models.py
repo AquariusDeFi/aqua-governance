@@ -1,13 +1,39 @@
+import math
+from decimal import Decimal
+
+import requests
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-import requests
+from aqua_governance.governance.onchain_actions import derive_proposal_onchain_action_args
+from aqua_governance.governance import payment_statuses
+from aqua_governance.governance import proposal_constants
 from django_quill.fields import QuillField
 from stellar_sdk import Keypair
 
-from aqua_governance.governance import payment_statuses, proposal_constants
-from aqua_governance.governance.onchain_actions import derive_proposal_onchain_action_args
+
+def read_ice_supply_amount(response):
+    """The ICE circulating supply in a stats answer, or None if it holds no number the supply column can store.
+
+    A boolean is not a number here, although ``float(True)`` is 1.0.  Zero and negative
+    amounts are returned as they are.
+    """
+    try:
+        amount = response.json()['ice_supply_amount']
+        if isinstance(amount, bool):
+            return None
+        amount = float(amount)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(amount):
+        return None
+    column = Proposal._meta.get_field('ice_circulating_supply')
+    limit = 10 ** (column.max_digits - column.decimal_places)
+    # Compared after the rounding the column applies, which can carry a value up to the limit.
+    if abs(amount) >= limit or abs(round(Decimal(amount), column.decimal_places)) >= limit:
+        return None
+    return amount
 
 
 class AssetToken(models.Model):
@@ -198,6 +224,13 @@ class Proposal(AssetProposalInfo):
     # asking about a hash that has stayed unknown for PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT.
     # Staging, promotion and the re-arm command clear it, so each attempt starts a new clock.
     payment_not_found_since = models.DateTimeField(null=True, blank=True)
+    # Why a confirmed submit payment is still waiting, as last sent to the operator in an alert:
+    # ``slot_conflict:<id of the proposal holding the slot>``, ``voting_window_too_short`` or
+    # ``invalid_submit_window``.  The alert goes out only when the reason found differs from
+    # this one, so the sweep alerts on a waiting submit once per reason rather than every
+    # minute.  Staging, promotion and the re-arm command clear it, so each attempt alerts
+    # afresh.
+    payment_retry_alerted = models.CharField(max_length=64, null=True, blank=True)
 
     vote_for_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
     vote_against_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
@@ -342,7 +375,9 @@ class Proposal(AssetProposalInfo):
             except requests.RequestException:
                 response = None
             if response is not None and response.status_code == 200:
-                self.ice_circulating_supply = float(response.json()['ice_supply_amount'])
+                supply = read_ice_supply_amount(response)
+                if supply is not None:
+                    self.ice_circulating_supply = supply
 
         super(Proposal, self).save(force_insert, force_update, using, update_fields)
 

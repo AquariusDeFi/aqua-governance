@@ -418,6 +418,11 @@ def reconcile_vote_group(
                 if metadata[0] > proposal.end_at:
                     continue
                 raw_item['original_metadata'] = metadata
+                balance_id = raw_item['balance_id']
+                if not raw_item['self_sponsored'] and origin_cache.get(balance_id) == balance_id:
+                    # No clawback created it, so it replaces no stored vote: a vote of its own,
+                    # dated by its own create like a self-sponsored one.
+                    raw_item['self_sponsored'] = True
             eligible_raw_items.append(raw_item)
         raw_items = eligible_raw_items
         existing_votes = [

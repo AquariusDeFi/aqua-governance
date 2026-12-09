@@ -9,6 +9,10 @@ still accepted - so the contract is that nothing in the flow moves.
 Two clauses are pinned here and nowhere else: ``POST /api/proposals/`` now answers 405, and
 ``POST /check_payment/`` reports the verdict the call actually computed rather than whatever
 is persisted on the row, so a poll cannot read success off a transition that never happened.
+
+``CheckPaymentAnswerTests`` pins the values of that answer: for a row the public detail
+endpoint does not serve, the fields that carry what the proposal says are empty, and the
+fields a client follows the payment by are as they are on the row.
 """
 from unittest.mock import patch
 
@@ -30,10 +34,13 @@ from aqua_governance.governance.tests._chain import (
 from aqua_governance.governance.tests._factories import (
     DEFAULT_CODE,
     DEFAULT_ISSUER,
+    DEFAULT_PROPOSED_BY,
     asset_narratives,
+    distinct_hash,
+    make_asset_proposal_raw,
     make_general_proposal,
 )
-from aqua_governance.governance.tests._promotions import VERIFY_PAYMENT, fine
+from aqua_governance.governance.tests._promotions import VERIFY_PAYMENT, PromotionTestCase, fine, verdict
 from aqua_governance.utils.memo import legacy_memo_digest
 
 
@@ -472,3 +479,160 @@ class FrontendCompatContractTests(OnChainTestCase):
         proposal.refresh_from_db()
         self.assertEqual(proposal.title, 'Browser proposal, revised')
         self.assertIs(proposal.separate_side_quorum, True)
+
+
+# What the answer for a row the public endpoints do not serve holds in place of each field
+# that carries what the proposal says, or who wrote it.
+EMPTY_CONTENT = {
+    'proposed_by': '',
+    'title': '',
+    'text': '',
+    'discord_channel_url': None,
+    'discord_channel_name': None,
+    'discord_username': None,
+    'history_proposal': [],
+    'onchain_action_args': [],
+    'asset_code': None,
+    'asset_issuer': None,
+    'asset_contract_address': None,
+    **dict.fromkeys(asset_narratives(), None),
+}
+
+
+@override_settings(DEBUG=False)
+class CheckPaymentAnswerTests(PromotionTestCase):
+    def check(self, proposal, payment_status):
+        with patch(VERIFY_PAYMENT, side_effect=lambda **kwargs: verdict(payment_status, kwargs['transaction_hash'])):
+            return self.client.post('/api/proposal/{0}/check_payment/'.format(proposal.id), format='json')
+
+    def public_answer(self, proposal):
+        response = self.client.get('/api/proposal/{0}/'.format(proposal.id))
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def assert_content_empty(self, answer):
+        self.assertEqual(set(answer), CHECK_PAYMENT_RESPONSE_KEYS)
+        self.assertEqual({key: answer[key] for key in EMPTY_CONTENT}, EMPTY_CONTENT)
+
+    def test_an_unpaid_draft_is_answered_without_its_content(self):
+        draft = self.pending_create(8000, title='Draft title', discord_username='draft-author')
+        self.assertEqual(self.client.get('/api/proposal/{0}/'.format(draft.id)).status_code, 404)
+
+        response = self.check(draft, Proposal.HORIZON_ERROR)
+
+        self.assertEqual(response.status_code, 200)
+        answer = response.json()
+        self.assert_content_empty(answer)
+        self.assertEqual(answer['id'], draft.id)
+        self.assertEqual(answer['payment_status'], Proposal.HORIZON_ERROR)
+        self.assertEqual(answer['payment_verification_status'], 'PENDING')
+        self.assertEqual(answer['proposal_status'], Proposal.DISCUSSION)
+        self.assertEqual(answer['proposal_type'], Proposal.PROPOSAL_TYPE_GENERAL)
+        self.assertEqual(answer['version'], draft.version)
+        self.assertIsNotNone(answer['created_at'])
+
+    def test_an_unpaid_asset_draft_is_answered_without_its_asset_or_narratives(self):
+        draft = make_asset_proposal_raw(
+            proposed_by=DEFAULT_PROPOSED_BY, transaction_hash=distinct_hash(8010),
+            draft=True, action=Proposal.TO_CREATE,
+        )
+
+        answer = self.check(draft, Proposal.HORIZON_ERROR).json()
+
+        self.assert_content_empty(answer)
+        self.assertEqual(answer['proposal_type'], Proposal.PROPOSAL_TYPE_ADD_ASSET)
+        self.assertEqual(answer['payment_status'], Proposal.HORIZON_ERROR)
+
+    def test_a_rejected_draft_is_answered_without_its_content_and_its_status_is_recorded(self):
+        draft = self.pending_create(8020, title='Draft title')
+
+        answer = self.check(draft, Proposal.BAD_MEMO).json()
+
+        self.assert_content_empty(answer)
+        self.assertEqual(answer['payment_status'], Proposal.BAD_MEMO)
+        draft.refresh_from_db()
+        self.assertEqual(draft.payment_status, Proposal.BAD_MEMO)
+        # A rejected creation is hidden, so the public endpoints still do not serve it.
+        self.assertTrue(draft.hide)
+        self.assertEqual(self.client.get('/api/proposal/{0}/'.format(draft.id)).status_code, 404)
+
+    def test_a_draft_this_call_publishes_is_answered_as_the_public_endpoint_serves_it(self):
+        draft = self.pending_create(8030, title='Draft title')
+
+        answer = self.check(draft, Proposal.FINE).json()
+
+        draft.refresh_from_db()
+        self.assertFalse(draft.draft)
+        self.assertEqual(answer['payment_status'], Proposal.FINE)
+        self.assertEqual(answer['title'], 'Draft title')
+        self.assertEqual(answer, self.public_answer(draft))
+
+    def test_a_hidden_proposal_is_not_found(self):
+        hidden = self.pending_create(8040, title='Hidden title', hide=True)
+
+        response = self.check(hidden, Proposal.HORIZON_ERROR)
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('Hidden title', response.content.decode())
+
+    def test_a_published_proposal_with_a_staged_update_is_answered_as_the_public_endpoint_serves_it(self):
+        proposal = self.pending_update(8050, title='Published title')
+
+        response = self.check(proposal, Proposal.HORIZON_ERROR)
+
+        self.assertEqual(response.status_code, 200)
+        answer = response.json()
+        self.assertEqual(answer['payment_status'], Proposal.HORIZON_ERROR)
+        self.assertEqual(answer['title'], 'Published title')
+        self.assertNotIn('Staged', response.content.decode())
+        self.assertEqual(answer, dict(self.public_answer(proposal), payment_status=Proposal.HORIZON_ERROR))
+
+    def test_a_published_proposal_with_a_staged_submit_is_answered_as_the_public_endpoint_serves_it(self):
+        proposal = self.pending_submit(8060, title='Published title', discord_username='author')
+
+        answer = self.check(proposal, Proposal.HORIZON_ERROR).json()
+
+        self.assertEqual(answer['title'], 'Published title')
+        self.assertEqual(answer['discord_username'], 'author')
+        self.assertEqual(answer, dict(self.public_answer(proposal), payment_status=Proposal.HORIZON_ERROR))
+
+    def test_a_published_proposal_with_nothing_staged_is_not_found(self):
+        proposal = make_general_proposal(transaction_hash=distinct_hash(8070))
+
+        self.assertEqual(self.check(proposal, Proposal.FINE).status_code, 404)
+
+    def test_every_answer_field_is_either_content_or_payment_state(self):
+        payment_state = {
+            'id', 'version', 'start_at', 'end_at', 'is_simple_proposal', 'proposal_status', 'payment_status',
+            'payment_verification_status', 'last_updated_at', 'vote_for_issuer', 'vote_against_issuer',
+            'abstain_issuer', 'vote_for_result', 'vote_against_result', 'vote_abstain_result',
+            'aqua_circulating_supply', 'ice_circulating_supply', 'created_at', 'percent_for_quorum',
+            'separate_side_quorum', 'proposal_type', 'onchain_action_type', 'onchain_execution_status',
+            'onchain_execution_tx_hash', 'onchain_execution_started_at', 'onchain_execution_submitted_at',
+            'onchain_execution_poll_count',
+        }
+
+        self.assertFalse(payment_state & set(EMPTY_CONTENT))
+        self.assertEqual(payment_state | set(EMPTY_CONTENT), CHECK_PAYMENT_RESPONSE_KEYS)
+
+
+class InternalPaymentStateTests(PromotionTestCase):
+    """The columns the payment checks keep for themselves are not part of any answer."""
+
+    INTERNAL_COLUMNS = {'payment_check_rejected_hash', 'payment_not_found_since', 'payment_retry_alerted'}
+
+    def test_the_detail_answer_keeps_its_key_set(self):
+        proposal = make_general_proposal(transaction_hash=distinct_hash(8080))
+
+        answer = self.client.get('/api/proposal/{0}/'.format(proposal.id)).json()
+
+        self.assertEqual(set(answer), CHECK_PAYMENT_RESPONSE_KEYS)
+        self.assertEqual(len(answer), 49)
+
+    def test_the_list_answer_carries_no_internal_payment_state(self):
+        make_general_proposal(transaction_hash=distinct_hash(8081))
+
+        listed = self.client.get('/api/proposal/').json()['results']
+
+        self.assertEqual(len(listed), 1)
+        self.assertFalse(self.INTERNAL_COLUMNS & set(listed[0]))
