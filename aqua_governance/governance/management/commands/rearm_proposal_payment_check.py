@@ -18,6 +18,7 @@ import logging
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from aqua_governance.governance.models import Proposal
 
@@ -60,6 +61,7 @@ class Command(BaseCommand):
                 'payment_not_found_since': proposal.payment_not_found_since,
                 'hide': proposal.hide,
                 'transaction_hash': proposal.transaction_hash,
+                'last_updated_at': proposal.last_updated_at,
             }
             fields = {
                 'action': options['action'],
@@ -69,6 +71,10 @@ class Command(BaseCommand):
             }
             if options['unhide']:
                 fields['hide'] = False
+            if proposal.draft:
+                # The sweep drops a draft whose last_updated_at is older than the not-found
+                # timeout, so re-arming one starts its waiting time again.
+                fields['last_updated_at'] = timezone.now()
             if (
                 options['action'] == Proposal.TO_CREATE
                 and proposal.transaction_hash is None

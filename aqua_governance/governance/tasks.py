@@ -1,5 +1,6 @@
 import logging
 from datetime import timedelta
+from itertools import chain
 from typing import Optional
 
 from django.conf import settings
@@ -173,7 +174,10 @@ def task_check_pending_proposal_payments():
         # Horizon every minute.  The F comparison is NULL for a row that was never
         # rejected, and Django's NOT (...) keeps such a row in the sweep.  A pending hash
         # Horizon has not found for the whole timeout leaves the sweep the same way; the
-        # owner's /check_payment/ call still asks Horizon about it.
+        # owner's /check_payment/ call still asks Horizon about it.  An unpaid draft leaves
+        # after the same timeout whether or not a run has reached it, counted from
+        # last_updated_at: its creation, renewed by a re-arm and by a found payment that
+        # waits for a conflicting proposal.
         proposals = (
             Proposal.objects.filter(hide=False)
             .exclude(action=Proposal.NONE)
@@ -188,9 +192,17 @@ def task_check_pending_proposal_payments():
             .exclude(
                 payment_not_found_since__lte=timezone.now() - settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT,
             )
-            .order_by('id')
+            .exclude(
+                draft=True,
+                last_updated_at__lte=timezone.now() - settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT,
+            )
         )
-        for proposal in proposals:
+        # Staged changes of existing proposals are checked first, in id order.  Unpaid drafts
+        # follow, newest first and at most PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS of them, so the
+        # number of drafts bounds neither the length of a run nor the wait of a paid proposal.
+        staged_changes = proposals.filter(draft=False).order_by('id')
+        drafts = proposals.filter(draft=True).order_by('-id')[:settings.PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS]
+        for proposal in chain(staged_changes, drafts):
             try:
                 proposal_transactions.check_transaction(proposal)
             except Exception:

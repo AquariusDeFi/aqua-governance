@@ -409,6 +409,16 @@ so three properties of it are load-bearing:
   costing Horizon traffic. So are rows whose `payment_not_found_since` is older than
   `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`: a hash Horizon has not found for that long. Re-arm
   one with `manage.py rearm_proposal_payment_check`; `/check_payment/` still asks Horizon.
+- **Staged changes before drafts, and a cap on drafts**: rows of existing proposals
+  (`draft=False`) are checked first, in id order; unpaid drafts follow, newest first, at most
+  `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` per run. Anyone can create a draft, so their number
+  must not set the length of a run or delay a paid update or submit. A draft left out of a
+  run is still confirmed by its own `/check_payment/` call.
+- **A draft leaves the sweep after `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`** counted from its
+  `last_updated_at`, whether or not a run reached it, so a backlog beyond the cap clears in
+  one timeout instead of one cap's worth per timeout. For a draft, `last_updated_at` is its
+  creation time, renewed by `rearm_proposal_payment_check` and by a found payment that waits
+  for a conflicting asset proposal.
 
 ### Task Call Chain
 
@@ -531,6 +541,7 @@ Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
 | `PROPOSAL_LEGACY_MEMO_ACCEPTED` | `True`. Whether `sha256(text_html)` is still accepted alongside the canonical `AQUA-GOV\|v1\|…` memo. Flip to `False` for v3 — an env flip with a deploy-free rollback, and the step that can strand an in-flight payment |
 | `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. **No `CACHES` is configured**, so any rate is per-process locmem multiplied by the worker count — point `CACHES['default']` at Redis before enabling it |
 | `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` | 24 h (`PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS`). How long the sweep keeps asking Horizon about a pending hash it has never found |
+| `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` | 100. How many unpaid drafts one sweep run asks Horizon about, newest first; staged changes of existing proposals are not capped |
 
 ### Advisory Lock IDs
 
@@ -561,7 +572,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 4. **Legacy v1 date cutoff**: `ProposalsView` (v1) hardcodes `created_at__lte=datetime(2022, 4, 15)`. Any proposal created after this date is invisible via the v1 API.
 
-5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with **no timeout**, so one hung request hangs the API call that made it. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
+5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request leaves `ice_circulating_supply` at its default, as a non-200 answer does. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
 
 6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since staging is unauthenticated and can change in between.
 
@@ -581,7 +592,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 14. **Operator commands** (`manage.py`, no other management commands exist):
     - `backfill_consumed_transactions [--dry-run]` — rebuilds the ledger from `Proposal.transaction_hash` and `HistoryProposal.transaction_hash`, skipping in-flight `TO_CREATE` rows. Idempotent; the same code migration `0031` runs. **Mandatory once after any deploy of this app that follows the migration.**
-    - `rearm_proposal_payment_check <id> --action <ACTION> [--unhide]` — clears `payment_check_rejected_hash` and `payment_not_found_since`, resets `payment_status`, re-sets `action`. The only remedy for a terminal verdict, since `action` and `payment_status` are in `ProposalAdmin.readonly_fields`. Re-arming a rejected creation with `--action TO_CREATE` puts its rejected hash back into `transaction_hash`, and refuses if another proposal holds that hash. Logs the before/after at ERROR; does **not** un-burn a claimed hash and does not restore `draft`.
+    - `rearm_proposal_payment_check <id> --action <ACTION> [--unhide]` — clears `payment_check_rejected_hash` and `payment_not_found_since`, resets `payment_status`, re-sets `action`, and on a draft sets `last_updated_at` to now so the sweep checks it again. The only remedy for a terminal verdict, since `action` and `payment_status` are in `ProposalAdmin.readonly_fields`. Re-arming a rejected creation with `--action TO_CREATE` puts its rejected hash back into `transaction_hash`, and refuses if another proposal holds that hash. Logs the before/after at ERROR; does **not** un-burn a claimed hash and does not restore `draft`.
 
 ---
 
