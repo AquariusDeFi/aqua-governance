@@ -59,6 +59,7 @@ class Command(BaseCommand):
                 'payment_status': proposal.payment_status,
                 'payment_check_rejected_hash': proposal.payment_check_rejected_hash,
                 'payment_not_found_since': proposal.payment_not_found_since,
+                'payment_retry_alerted': proposal.payment_retry_alerted,
                 'hide': proposal.hide,
                 'transaction_hash': proposal.transaction_hash,
                 'last_updated_at': proposal.last_updated_at,
@@ -68,6 +69,7 @@ class Command(BaseCommand):
                 'payment_status': Proposal.FINE,
                 'payment_check_rejected_hash': None,
                 'payment_not_found_since': None,
+                'payment_retry_alerted': None,
             }
             if options['unhide']:
                 fields['hide'] = False

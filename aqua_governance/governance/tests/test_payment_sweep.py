@@ -8,6 +8,7 @@ inside it.
 """
 import json
 from datetime import timedelta
+from decimal import Decimal
 from io import StringIO
 from unittest.mock import call, patch
 
@@ -266,6 +267,59 @@ class DraftCreationTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(Proposal.objects.get(id=response.json()['id']).ice_circulating_supply, 0)
         self.assertEqual(mock_get.call_args, call(settings.ICE_CIRCULATING_URL, timeout=10))
+
+    def test_a_draft_is_created_when_the_ice_supply_answer_cannot_be_read(self):
+        bodies = [b'<html>busy</html>'] + [
+            json.dumps(answer).encode()
+            for answer in [{}, {'ice_supply_amount': None}, {'ice_supply_amount': 'many'},
+                           {'ice_supply_amount': 'NaN'}, {'ice_supply_amount': float('inf')},
+                           {'ice_supply_amount': True}, {'ice_supply_amount': 1e13},
+                           {'ice_supply_amount': '1e13'}, {'ice_supply_amount': 1e20}]
+        ]
+        for index, body in enumerate(bodies):
+            # One pending draft per proposer: the previous subtest's draft would refuse this one.
+            Proposal.objects.all().delete()
+            answer = requests.Response()
+            answer.status_code = 200
+            answer._content = body
+            payload = {
+                'proposed_by': DEFAULT_PROPOSED_BY,
+                'title': 'Supply unreadable',
+                'text': '<p>Text</p>',
+                'transaction_hash': distinct_hash(5200 + 10 * index),
+                'envelope_xdr': 'create-xdr',
+                'discord_username': None,
+            }
+            with self.subTest(body=body), patch(INSPECT_ENVELOPE, return_value=Proposal.FINE), patch(
+                'aqua_governance.governance.models.requests.get', return_value=answer,
+            ):
+                response = APIClient(raise_request_exception=False).post('/api/proposal/', payload, format='json')
+
+                self.assertEqual(response.status_code, 201)
+                self.assertEqual(Proposal.objects.get(id=response.json()['id']).ice_circulating_supply, 0)
+
+    def test_a_draft_takes_a_zero_negative_or_largest_ice_supply_as_answered(self):
+        for index, amount in enumerate([0, -5, '9999999999999']):
+            Proposal.objects.all().delete()
+            answer = requests.Response()
+            answer.status_code = 200
+            answer._content = json.dumps({'ice_supply_amount': amount}).encode()
+            payload = {
+                'proposed_by': DEFAULT_PROPOSED_BY,
+                'title': 'Supply answered',
+                'text': '<p>Text</p>',
+                'transaction_hash': distinct_hash(5300 + 10 * index),
+                'envelope_xdr': 'create-xdr',
+                'discord_username': None,
+            }
+            with self.subTest(amount=amount), patch(INSPECT_ENVELOPE, return_value=Proposal.FINE), patch(
+                'aqua_governance.governance.models.requests.get', return_value=answer,
+            ):
+                response = APIClient(raise_request_exception=False).post('/api/proposal/', payload, format='json')
+
+                self.assertEqual(response.status_code, 201)
+                stored = Proposal.objects.get(id=response.json()['id']).ice_circulating_supply
+                self.assertEqual(stored, Decimal(str(amount)))
 
 
 class PaymentSweepOverlapGuardTests(ProposalSweepBase):

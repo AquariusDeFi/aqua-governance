@@ -17,11 +17,17 @@ def find_origin_claimable_balance_id(
     stop_balance_ids: Collection[str] = (),
 ) -> Optional[str]:
     """
-    Trace claimable-balance replacement chain backwards until first create operation
-    where sponsor is among claimant destinations, or until a balance in
-    ``stop_balance_ids``, the start balance included.
+    Trace claimable-balance replacement chain backwards to the balance it started from, or
+    to a balance in ``stop_balance_ids``, the start balance included.
 
-    Returns that balance id on success, otherwise None.
+    A balance is a replacement when the operation before its create, in the same
+    transaction, claws back a balance of the same asset for the same claimant destinations.
+    Only the issuer of an asset can claw it back, so the asset is compared: anyone can claw
+    back a balance of an asset they issue.  The chain starts at the first balance created
+    otherwise, whoever sponsored it.  A balance in ``stop_balance_ids`` is returned as soon
+    as the walk reaches it, without that comparison.
+
+    Returns that balance id, or None when Horizon does not show the chain.
     """
     if not start_balance_id:
         logger.warning("Origin trace skipped: empty start_balance_id")
@@ -43,6 +49,8 @@ def find_origin_claimable_balance_id(
     )
 
     current_balance_id = start_balance_id
+    # The balance the walk stepped back from, with its asset and claimant destinations.
+    stepped_from: Optional[tuple[str, Any, frozenset[str]]] = None
     for depth in range(max_depth):
         if current_balance_id in stop_balance_ids:
             logger.info(
@@ -92,6 +100,16 @@ def find_origin_claimable_balance_id(
             )
             return None
 
+        if stepped_from is not None and _asset_and_destinations(create_op) != stepped_from[1:]:
+            logger.info(
+                'Origin trace found origin for start=%s: origin=%s depth=%s (the clawed-back balance '
+                'has another asset or other claimants)',
+                start_balance_id,
+                stepped_from[0],
+                depth,
+            )
+            return stepped_from[0]
+
         if _sponsor_in_claimant_destinations(create_op):
             logger.info(
                 "Origin trace found origin for start=%s: origin=%s depth=%s",
@@ -135,10 +153,33 @@ def find_origin_claimable_balance_id(
             current_balance_id,
             len(tx_records),
         )
-        previous_balance_id = _extract_previous_balance_id(tx_records, str(create_operation_id))
-        if not previous_balance_id:
+        create_index = _operation_index(tx_records, str(create_operation_id))
+        if create_index is None:
             logger.warning(
-                "Origin trace stopped for start=%s at depth=%s: previous balance id not found "
+                'Origin trace stopped for start=%s at depth=%s: create operation not in its transaction '
+                '(balance_id=%s tx_hash=%s create_op_id=%s)',
+                start_balance_id,
+                depth,
+                current_balance_id,
+                transaction_hash,
+                create_operation_id,
+            )
+            return None
+
+        previous_operation = tx_records[create_index - 1] if create_index > 0 else None
+        if previous_operation is None or previous_operation.get('type') != 'clawback_claimable_balance':
+            logger.info(
+                'Origin trace found origin for start=%s: origin=%s depth=%s (created without a clawback)',
+                start_balance_id,
+                current_balance_id,
+                depth,
+            )
+            return current_balance_id
+
+        previous_balance_id = previous_operation.get('balance_id')
+        if previous_balance_id is None:
+            logger.warning(
+                'Origin trace stopped for start=%s at depth=%s: clawback without a balance id '
                 "(balance_id=%s tx_hash=%s create_op_id=%s)",
                 start_balance_id,
                 depth,
@@ -155,7 +196,8 @@ def find_origin_claimable_balance_id(
             current_balance_id,
             previous_balance_id,
         )
-        current_balance_id = previous_balance_id
+        stepped_from = (current_balance_id, *_asset_and_destinations(create_op))
+        current_balance_id = str(previous_balance_id)
 
     logger.warning(
         "Origin trace stopped for start=%s: max_depth=%s reached",
@@ -176,27 +218,16 @@ def _extract_single_create_op(records: list[dict[str, Any]]) -> Optional[dict[st
     return create_ops[0]
 
 
-def _extract_previous_balance_id(
-    tx_records: list[dict[str, Any]],
-    create_operation_id: str,
-) -> Optional[str]:
-    create_index = None
+def _operation_index(tx_records: list[dict[str, Any]], operation_id: str) -> Optional[int]:
     for index, operation in enumerate(tx_records):
-        if str(operation.get("id")) == create_operation_id:
-            create_index = index
-            break
+        if str(operation.get('id')) == operation_id:
+            return index
+    return None
 
-    if create_index is None or create_index == 0:
-        return None
 
-    previous_operation = tx_records[create_index - 1]
-    if previous_operation.get("type") != "clawback_claimable_balance":
-        return None
-
-    previous_balance_id = previous_operation.get("balance_id")
-    if previous_balance_id is None:
-        return None
-    return str(previous_balance_id)
+def _asset_and_destinations(create_operation: dict[str, Any]) -> tuple[Any, frozenset[str]]:
+    destinations = frozenset(claimant.get('destination') for claimant in create_operation.get('claimants') or [])
+    return create_operation.get('asset'), destinations
 
 
 def _sponsor_in_claimant_destinations(create_operation: dict[str, Any]) -> bool:

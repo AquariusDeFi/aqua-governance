@@ -508,8 +508,8 @@ def _check_submit_transaction(proposal):
                 allow_current_week=True,
             )
         except ValidationError as exc:
-            _mark_submit_retry_state(locked_proposal, status)
-            _log_invalid_submit_window(locked_proposal, transition, status, exc)
+            if _mark_submit_retry_state(locked_proposal, status, reason='invalid_submit_window'):
+                _log_invalid_submit_window(locked_proposal, transition, status, exc)
             proposal.refresh_from_db()
             return {
                 'outcome': 'invalid_submit_window',
@@ -549,8 +549,8 @@ def _check_submit_transaction(proposal):
         try:
             validate_minimum_voting_duration(new_start_at, new_end_at, now=now, min_days=min_voting_duration_days)
         except ValidationError as exc:
-            _mark_submit_retry_state(locked_proposal, status)
-            _log_invalid_submit_window(locked_proposal, transition, status, exc)
+            if _mark_submit_retry_state(locked_proposal, status, reason='voting_window_too_short'):
+                _log_invalid_submit_window(locked_proposal, transition, status, exc)
             proposal.refresh_from_db()
             return {
                 'outcome': 'voting_window_too_short',
@@ -576,8 +576,8 @@ def _check_submit_transaction(proposal):
             exclude_proposal_id=locked_proposal.id,
         )
         if conflict is not None:
-            _mark_submit_retry_state(locked_proposal, status)
-            _log_submit_slot_conflict(locked_proposal, transition, status, conflict)
+            if _mark_submit_retry_state(locked_proposal, status, reason=_slot_conflict_reason(conflict)):
+                _log_submit_slot_conflict(locked_proposal, transition, status, conflict)
             proposal.refresh_from_db()
             return {
                 'outcome': 'slot_conflict',
@@ -602,8 +602,8 @@ def _check_submit_transaction(proposal):
                 exclude_proposal_id=locked_proposal.id,
             )
             if conflict is not None:
-                _mark_submit_retry_state(locked_proposal, status)
-                _log_submit_slot_conflict(locked_proposal, transition, status, conflict)
+                if _mark_submit_retry_state(locked_proposal, status, reason=_slot_conflict_reason(conflict)):
+                    _log_submit_slot_conflict(locked_proposal, transition, status, conflict)
                 proposal.refresh_from_db()
                 return {
                     'outcome': 'slot_conflict',
@@ -770,6 +770,7 @@ def _apply_submit_confirmation(
     proposal.payment_status = status
     proposal.payment_check_rejected_hash = None
     proposal.payment_not_found_since = None
+    proposal.payment_retry_alerted = None
     proposal.start_at = transition.start_at
     proposal.end_at = transition.end_at
     proposal.proposal_status = proposal_status
@@ -787,7 +788,7 @@ def _apply_submit_confirmation(
         sync_proposal_queue_slot(proposal)
 
 
-def _mark_submit_retry_state(proposal, status):
+def _mark_submit_retry_state(proposal, status, *, reason=None):
     """Record a confirmed payment on a submit that could not be applied yet.
 
     A conditional UPDATE rather than a ``save()``: the caller's instance has been through a
@@ -795,13 +796,25 @@ def _mark_submit_retry_state(proposal, status):
     so writing the whole row would revert whatever a concurrent request wrote meanwhile.
     Horizon has found the payment, so the not-found clock stops and the sweep keeps
     retrying the transition.
+
+    ``reason`` is why the transition waits, for a caller that alerts the operator.
+    It is recorded when it differs from ``payment_retry_alerted``, and the return value
+    says whether it did: the caller alerts only then, so the sweep alerts once per reason
+    instead of on every pass.  ``proposal`` is read under the row lock, so two passes cannot
+    both see the old reason.  Without ``reason`` the recorded reason is left as it is.
     """
-    type(proposal).objects.filter(id=proposal.id, action=proposal.TO_SUBMIT).update(
-        payment_status=status,
-        payment_not_found_since=None,
-    )
-    proposal.payment_status = status
-    proposal.payment_not_found_since = None
+    fields = {'payment_status': status, 'payment_not_found_since': None}
+    changed = reason is not None and proposal.payment_retry_alerted != reason
+    if changed:
+        fields['payment_retry_alerted'] = reason
+    type(proposal).objects.filter(id=proposal.id, action=proposal.TO_SUBMIT).update(**fields)
+    for name, value in fields.items():
+        setattr(proposal, name, value)
+    return changed
+
+
+def _slot_conflict_reason(conflict):
+    return 'slot_conflict:{0}'.format(conflict.proposal.id)
 
 
 def _min_voting_duration_days(proposal):
