@@ -526,6 +526,7 @@ holds **read** serializers only; it no longer has a create path.
 | `PROPOSAL_COST` | 1,000,000 — dead. Its only remaining reference is an unreached fallback branch in `payments._resolve_payment_amount`; every caller passes an explicit amount (TODO: remove) |
 | `DISCUSSION_TIME` | `timedelta(days=7)` — minimum discussion before submit |
 | `EXPIRED_TIME` | `timedelta(days=30)` — auto-expire DISCUSSION proposals |
+| `DEFAULT_MIN_VOTING_DURATION_DAYS` / `ASSET_MIN_VOTING_DURATION_DAYS` | 7 / 7 — the voting time a submit promotion must still leave in its slot (`end_at` + 1 s − the later of `start_at` and now), for general / asset proposals. With weekly slots and 7 days, a submit confirmed after its slot has started is not applied: `check_payment` answers 409 `proposal_voting_window_too_short`, the payment is not consumed, `action` stays `TO_SUBMIT` and the operator is alerted |
 | `NETWORK_PASSPHRASE` | Stellar Public Network passphrase |
 
 Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a

@@ -158,6 +158,26 @@ def validate_weekly_queue_slot(
         raise ValidationError(errors)
 
 
+def validate_minimum_voting_duration(
+    start_at: datetime,
+    end_at: datetime,
+    *,
+    now: datetime,
+    min_days: int,
+) -> None:
+    """Refuse a slot that leaves the vote open for less than ``min_days`` from now on.
+
+    ``end_at`` is the last second of the slot, so a whole weekly slot lasts exactly seven days.
+    """
+    remaining = end_at + QUEUE_SLOT_END_INCLUSIVE_OFFSET - max(start_at, now)
+    if remaining < timedelta(days=min_days):
+        raise ValidationError({
+            'start_at': 'The selected queue slot leaves less than the minimum voting duration of {0} days.'.format(
+                min_days,
+            ),
+        })
+
+
 def proposal_uses_queue_slot(proposal) -> bool:
     return (
         proposal.hide is False
