@@ -136,7 +136,7 @@ aqua-governance/
     │   ├── consumed_transaction_backfill.py  # shared by migration 0031 and the command
     │   ├── db_locks.py        # advisory locks: asset transition, payment sweep
     │   ├── filters.py         # DRF filter backends (status, owner, vote_owner)
-    │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param)
+    │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param, capped at 1000)
     │   ├── tasks.py           # All Celery tasks
     │   ├── task_logic/        # vote indexing + proposal finalization helpers
     │   ├── parser.py          # generate_vote_key, parse_vote (CB → LogVote)
@@ -465,7 +465,7 @@ Registered in `aqua_governance/governance/urls.py`.
 | `/api/votes-for-proposal/` | `proposal_id` | integer | Filter votes by proposal; a non-integer is a 400 |
 | Any | `ordering` | field names | Override sort order. On `/api/proposal/` only list-serializer fields that are model columns are accepted; other names are ignored |
 | Any on the proposal and vote lists | any | — | A value containing a NUL character is a 400 |
-| Any | `limit` | integer | Override page size (default 30) |
+| Any | `limit` | integer | Override page size (default 30, at most 1000; a larger value is served as 1000) |
 
 ### Serializer Classes (v2)
 
