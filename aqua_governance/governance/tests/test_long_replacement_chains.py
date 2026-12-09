@@ -214,6 +214,19 @@ class LongReplacementChainTests(TestCase):
 
         self.assertEqual(set(self.saved_votes()), {'own-vote', 'other'})
 
+    def test_a_balance_another_account_sponsored_is_not_taken_for_a_replacement_of_a_stored_vote(self):
+        # The stored vote's balance is gone from the listing; the other balance is not its replacement.
+        stored = self.stored_vote('own-vote')
+        other = self.sponsored_by_another_account('other', self.end - timedelta(days=1))
+
+        self.snapshot([other], self.end + timedelta(minutes=1), freezing_amount=True)
+
+        stored.refresh_from_db()
+        self.assertEqual(stored.claimable_balance_id, 'own-vote')
+        self.assertEqual(stored.amount, Decimal('100'))
+        self.assertEqual(set(self.saved_votes()), {'own-vote', 'other'})
+        self.assertEqual(self.saved_votes()['other'].original_amount, Decimal('1'))
+
     def test_a_replacement_of_a_balance_another_account_sponsored_keeps_its_date(self):
         created_at = self.end - timedelta(days=3)
         self.sponsored_by_another_account('other', created_at)
