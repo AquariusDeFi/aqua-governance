@@ -187,20 +187,18 @@ aqua-governance/
 
 ### Payment Verification — one gate, and one advisory check
 
-**The payment is the authorization.** There is no session, token or signature auth
-anywhere in this service, and the envelope a client posts is unsigned and therefore
-worthless as a credential (Horizon will also serve the *signed* envelope of any past
-transaction to anyone). What authorizes a transition is the AQUA payment Horizon
-attests, checked at promotion time. Everything in the HTTP request — the envelope,
-the staged `new_*` copy — is a claim to be checked.
+**The payment is the authorization.** What authorizes a transition is the AQUA payment
+Horizon attests, checked at promotion time. Nothing in the HTTP request authorizes
+anything: the posted envelope and the staged `new_*` copy are claims to be checked.
 
 **The gate: `verify_payment` (`utils/payments.py`), called from
 `proposal_transactions.check_transaction()`** via the beat sweep or
 `POST /api/proposal/{id}/check_payment/`. Four checks, all required:
 
-- **Check A — payer.** The AQUA payment *operation*'s own source (muxed `M…` folded to
-  its `G…`) must equal `proposal.proposed_by`. Operation level, not transaction level:
-  a transaction can pay 1 AQUA from the victim and the rest from the attacker.
+- **Check A — payer.** One AQUA payment operation carries the whole amount, and that
+  operation's own source (muxed `M…` folded to its `G…`) must equal
+  `proposal.proposed_by`. Read the operation's source, not the transaction's, and never
+  sum amounts across operations.
 - **Check B — single use.** Every hash the transaction resolves under (including a
   fee-bump's inner and outer hash) is claimed in `ConsumedTransaction`, as the **last**
   statement of the transaction that applies the transition. A payment authorizes exactly
@@ -221,11 +219,10 @@ asking about that hash once it has stayed unknown for `PROPOSAL_PAYMENT_NOT_FOUN
 
 **The advisory check: `inspect_envelope` (`utils/payments.py`)**, called by the create /
 update / submit serializers at staging time. It parses the posted `envelope_xdr`
-offline and returns the same status vocabulary so an honest client learns *before
-signing* that its envelope is wrong. It is **not** a security control and no transition
-depends on it — anyone can post any envelope. Same for
-`ProposalViewSet._reject_declared_owner_mismatch`: it compares the envelope's declared
-source to `proposed_by` purely to give a wrong-wallet client a legible error.
+offline and returns the same status vocabulary so a client learns *before signing*
+that its envelope is wrong. It authorizes nothing and no transition depends on it. Same
+for `ProposalViewSet._reject_declared_owner_mismatch`: it compares the envelope's
+declared source to `proposed_by` only to give a wrong-wallet client a legible error.
 
 ### Vote Key Format
 
@@ -402,8 +399,8 @@ so three properties of it are load-bearing:
   session-level, not `pg_advisory_xact_lock`: the sweep must not hold a transaction open
   across Horizon calls, and its id must differ from the asset-transition lock, which the
   promotions themselves take.
-- **Per-row `try/except`**, because promotion now raises for real — a rejected claim, a
-  deadlock, a programming error. One poisoned row must not stop the rows behind it.
+- **Per-row `try/except`**, because promotion can raise — a rejected claim, a deadlock,
+  a programming error. One failing row must not stop the rows behind it.
 - **`.order_by('id')` plus a terminal-rejection filter**: rows whose pending hash equals
   `payment_check_rejected_hash` are excluded in SQL, so a permanently-failing row stops
   costing Horizon traffic. So are rows whose `payment_not_found_since` is older than
@@ -539,7 +536,7 @@ Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
 | Setting | Value |
 |---------|-------|
 | `PROPOSAL_LEGACY_MEMO_ACCEPTED` | `True`. Whether `sha256(text_html)` is still accepted alongside the canonical `AQUA-GOV\|v1\|…` memo. Flip to `False` for v3 — an env flip with a deploy-free rollback, and the step that can strand an in-flight payment |
-| `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. **No `CACHES` is configured**, so any rate is per-process locmem multiplied by the worker count — point `CACHES['default']` at Redis before enabling it |
+| `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. A rate needs a shared `CACHES['default']` (e.g. Redis): the default cache is per process |
 | `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` | 24 h (`PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS`). How long the sweep keeps asking Horizon about a pending hash it has never found |
 | `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` | 100. How many unpaid drafts one sweep run asks Horizon about, newest first; staged changes of existing proposals are not capped |
 
@@ -564,7 +561,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 ## 9. Important Patterns and Gotchas
 
-1. **No authentication, and no ownership check either.** All API endpoints are `AllowAny` and `REST_FRAMEWORK` sets no authentication classes, so the API reads no Basic or session credentials (the admin keeps Django's session login), and *nothing* in the request proves ownership: the posted envelope is unsigned, so any caller can name any source account, and Horizon hands out the signed envelope of any past transaction on request. `ProposalViewSet._reject_declared_owner_mismatch()` (formerly `_check_owner_permissions()`, a name that no longer exists) compares the declared envelope source to `proposed_by` **as an input-consistency check only** — it exists to give an honest client with the wrong wallet connected a legible 403. Do not put a security decision behind it. Authorization is the on-chain payment, checked at promotion time (§4). Consequently, **staging is open**: anyone can overwrite another account's `new_title` / `new_text` / `new_transaction_hash`. That is a known, documented residual — the fix is that promotion refuses to apply what the payment does not attest, not a check at the staging layer.
+1. **Authorization is the payment, not the request.** All API endpoints are `AllowAny` and `REST_FRAMEWORK` sets no authentication classes (the admin keeps Django's session login). Authorization is the on-chain payment, checked at promotion time (§4); nothing in an API request establishes ownership. `ProposalViewSet._reject_declared_owner_mismatch()` compares the declared envelope source to `proposed_by` **as an input-consistency check only**, to give a client with the wrong wallet connected a legible 403. Do not put a security decision behind it, and do not add authorization at the staging layer: promotion applies only what the verified payment attests.
 
 2. **QuillField serializer quirk**: `serializer_fields.QuillField.get_attribute()` hardcodes `instance.text.html` regardless of the field name. This works for `text` fields but must be overridden for `new_text`. `to_internal_value` refuses HTML that `utils.rich_text.sanitize_proposal_html` would change (a 400 before payment; the memo commits to the exact text, so it is never rewritten) and wraps accepted HTML in a `Quill` object with empty delta. `to_representation` returns the HTML through the same allow-list, and an empty string for a stored value that is not a string; the admin editor widget receives the text the same way.
 
@@ -574,7 +571,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request leaves `ice_circulating_supply` at its default, as a non-200 answer does. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
 
-6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since staging is unauthenticated and can change in between.
+6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since they can change in between.
 
 7. **`GenerateGrouKeyException` typo**: The exception class name is intentionally `GenerateGrouKeyException` (missing 'p'). It is imported consistently across the codebase — don't rename it without updating all imports.
 
@@ -586,7 +583,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 11. **`update_proposal_final_results` uses `update_fields`**: it saves only `['vote_for_result', 'vote_against_result', 'vote_abstain_result', 'ice_circulating_supply']`, then dispatches the on-chain hook if the ICE supply fetch was fresh. It lives in `task_logic/proposal_finalization.py`, not in `tasks.py`.
 
-12. **Legacy `PROPOSAL_COST` is dead**: the four functions that used to read it (`check_payment`, `check_xdr_payment`, `check_proposal_status`, `check_transaction_xdr`) no longer exist. Every caller now passes an explicit `PROPOSAL_CREATE_OR_UPDATE_COST` (100K) or `PROPOSAL_SUBMIT_COST` (900K), compared exactly, so the constant is reachable only through an unexercised fallback branch in `payments._resolve_payment_amount`.
+12. **Legacy `PROPOSAL_COST` is dead**: every caller passes an explicit `PROPOSAL_CREATE_OR_UPDATE_COST` (100K) or `PROPOSAL_SUBMIT_COST` (900K), compared exactly, so the constant is reachable only through an unexercised fallback branch in `payments._resolve_payment_amount`.
 
 13. **A hash is spent once, globally**: `ConsumedTransaction` is keyed on `transaction_hash` alone and is never updated. Never write it directly — go through `claim_transaction_hashes()`, and keep the claim as the **last** statement of the applying transaction so a rollback releases it. Deleting a proposal leaves its claims behind (`SET_NULL`) on purpose.
 
@@ -623,10 +620,3 @@ pipenv run celery -A aqua_governance.taskapp beat -l info
 ```
 
 Settings module defaults to `config.settings.dev`. Set `DJANGO_SETTINGS_MODULE` to override.
-
----
-
-## 11. Related Docs
-
-Deeper design notes (overview, models, tasks, API, business logic) are kept in
-the Aquarius team's internal knowledge base — ask the team for access.
