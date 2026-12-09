@@ -224,6 +224,13 @@ class Proposal(AssetProposalInfo):
     # asking about a hash that has stayed unknown for PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT.
     # Staging, promotion and the re-arm command clear it, so each attempt starts a new clock.
     payment_not_found_since = models.DateTimeField(null=True, blank=True)
+    # Why a confirmed submit payment is still waiting, as last sent to the operator in an alert:
+    # ``slot_conflict:<id of the proposal holding the slot>``, ``voting_window_too_short`` or
+    # ``invalid_submit_window``.  The alert goes out only when the reason found differs from
+    # this one, so the sweep alerts on a waiting submit once per reason rather than every
+    # minute.  Staging, promotion and the re-arm command clear it, so each attempt alerts
+    # afresh.
+    payment_retry_alerted = models.CharField(max_length=64, null=True, blank=True)
 
     vote_for_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
     vote_against_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)

@@ -767,6 +767,7 @@ class ProposalUpdateSerializer(serializers.ModelSerializer):  # think about join
         # normal recovery from a memo or payer mismatch.  The not-found clock restarts too.
         validated_data["payment_check_rejected_hash"] = None
         validated_data["payment_not_found_since"] = None
+        validated_data["payment_retry_alerted"] = None
 
         with transaction.atomic():
             locked_instance = Proposal.objects.select_for_update().get(id=instance.id)
@@ -928,6 +929,7 @@ class SubmitSerializer(serializers.ModelSerializer):
         # normal recovery from a memo or payer mismatch.  The not-found clock restarts too.
         validated_data["payment_check_rejected_hash"] = None
         validated_data["payment_not_found_since"] = None
+        validated_data["payment_retry_alerted"] = None
 
         with transaction.atomic():
             acquire_proposal_transition_lock()

@@ -614,3 +614,25 @@ class CheckPaymentAnswerTests(PromotionTestCase):
 
         self.assertFalse(payment_state & set(EMPTY_CONTENT))
         self.assertEqual(payment_state | set(EMPTY_CONTENT), CHECK_PAYMENT_RESPONSE_KEYS)
+
+
+class InternalPaymentStateTests(PromotionTestCase):
+    """The columns the payment checks keep for themselves are not part of any answer."""
+
+    INTERNAL_COLUMNS = {'payment_check_rejected_hash', 'payment_not_found_since', 'payment_retry_alerted'}
+
+    def test_the_detail_answer_keeps_its_key_set(self):
+        proposal = make_general_proposal(transaction_hash=distinct_hash(8080))
+
+        answer = self.client.get('/api/proposal/{0}/'.format(proposal.id)).json()
+
+        self.assertEqual(set(answer), CHECK_PAYMENT_RESPONSE_KEYS)
+        self.assertEqual(len(answer), 49)
+
+    def test_the_list_answer_carries_no_internal_payment_state(self):
+        make_general_proposal(transaction_hash=distinct_hash(8081))
+
+        listed = self.client.get('/api/proposal/').json()['results']
+
+        self.assertEqual(len(listed), 1)
+        self.assertFalse(self.INTERNAL_COLUMNS & set(listed[0]))
