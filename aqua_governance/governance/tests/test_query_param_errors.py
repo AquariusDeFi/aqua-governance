@@ -1,6 +1,6 @@
 """Malformed query parameters and over-long fields get a 400; unknown ordering names are ignored.
 
-A page size above the cap is served at the cap.
+A page size above the cap is served at the cap, and a JSON body nested too deeply is a 400.
 """
 from datetime import timedelta
 from unittest.mock import patch
@@ -142,3 +142,11 @@ class QueryParamErrorTests(TestCase):
                 self.assertEqual(response.json()['count'], 1001)
                 self.assertEqual(len(response.json()['results']), 1000)
                 self.assertIsNotNone(response.json()['next'])
+
+    def test_a_json_body_nested_deeper_than_the_parser_allows_is_a_400(self):
+        response = self.client.post(
+            '/api/proposal/', '[' * 100000 + ']' * 100000, content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('detail', response.json())

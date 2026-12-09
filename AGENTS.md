@@ -137,6 +137,7 @@ aqua-governance/
     │   ├── db_locks.py        # advisory locks: asset transition, payment sweep
     │   ├── filters.py         # DRF filter backends (status, owner, vote_owner)
     │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param, capped at 1000)
+    │   ├── request_parsers.py # NestingLimitedJSONParser (too-deep JSON is a 400)
     │   ├── tasks.py           # All Celery tasks
     │   ├── task_logic/        # vote indexing + proposal finalization helpers
     │   ├── parser.py          # generate_vote_key, parse_vote (CB → LogVote)
