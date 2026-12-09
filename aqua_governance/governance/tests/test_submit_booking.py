@@ -719,3 +719,16 @@ class MinimumVotingDurationTests(TestCase):
 
         self.assertEqual(general_result['outcome'], 'booked')
         self.assert_not_applied(asset, asset_result)
+
+    def test_check_payment_answers_a_late_submit_with_a_conflict(self, mock_now, _mock_verify):
+        mock_now.return_value = self.START_AT + timedelta(days=3)
+        proposal = self._staged_submit()
+
+        with patch(ALERT):
+            response = APIClient().post(f'/api/proposal/{proposal.id}/check_payment/', {}, format='json')
+
+        self.assertEqual(response.status_code, 409)
+        body = response.json()
+        self.assertEqual(body['code'], 'proposal_voting_window_too_short')
+        self.assertEqual(body['min_voting_duration_days'], 7)
+        self.assertEqual(body['selected_slot'], {'start_at': '2026-07-13T00:00:00Z', 'end_at': '2026-07-19T23:59:59Z'})

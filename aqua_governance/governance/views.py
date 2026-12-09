@@ -240,6 +240,19 @@ class ProposalViewSet(
                 },
                 status=status.HTTP_409_CONFLICT,
             )
+        if result and result.get('outcome') == 'voting_window_too_short':
+            return Response(
+                data={
+                    'detail': 'The selected queue slot no longer leaves the minimum voting duration.',
+                    'code': 'proposal_voting_window_too_short',
+                    'selected_slot': {
+                        'start_at': proposal.new_start_at,
+                        'end_at': proposal.new_end_at,
+                    },
+                    'min_voting_duration_days': result.get('min_voting_duration_days'),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
         if result and result.get('payment_status'):
             # Report the verdict this call actually produced.  A path that persists nothing
             # - a stale staged copy, say - leaves the stored column saying FINE from
