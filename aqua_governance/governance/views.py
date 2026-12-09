@@ -259,7 +259,12 @@ class ProposalViewSet(
             # staging, and returning that would tell the owner's polling loop the transition
             # succeeded.  Assign to the in-memory instance only - never save().
             proposal.payment_status = result['payment_status']
-        return Response(data=self.get_serializer(instance=proposal).data)
+        data = self.get_serializer(instance=proposal).data
+        # Read after the check, which can publish the row: the content goes out only for a
+        # row the public detail endpoint serves, the rows of ``queryset`` that are not drafts.
+        if not self.queryset.filter(pk=proposal.pk, draft=False).exists():
+            data = serializers_v2.without_unpublished_content(data)
+        return Response(data=data)
 
 
 class AssetProposalViewSet(CreateModelMixin, GenericViewSet):

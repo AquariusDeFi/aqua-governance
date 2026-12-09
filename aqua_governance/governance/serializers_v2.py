@@ -389,6 +389,27 @@ class ProposalDetailSerializer(serializers.ModelSerializer):
         return obj.payment_verification_status
 
 
+# The fields of ProposalDetailSerializer that carry what a proposal says or who wrote it, and
+# the value each takes in an answer about a row the public endpoints do not serve.  The other
+# fields describe the state of the payment and of the vote, and keep their values.
+UNPUBLISHED_CONTENT_EMPTY_VALUES = {
+    'proposed_by': '',
+    'title': '',
+    'text': '',
+    'discord_channel_url': None,
+    'discord_channel_name': None,
+    'discord_username': None,
+    'history_proposal': [],
+    'onchain_action_args': [],
+    **dict.fromkeys(ASSET_FIELDS, None),
+}
+
+
+def without_unpublished_content(data):
+    """A ProposalDetailSerializer answer with every content field empty and every key kept."""
+    return {**data, **UNPUBLISHED_CONTENT_EMPTY_VALUES}
+
+
 # ---------------------------------------------------------------------------
 # Create serializer — GENERAL only
 # ---------------------------------------------------------------------------
