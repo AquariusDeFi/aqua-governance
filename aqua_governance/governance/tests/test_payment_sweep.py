@@ -15,6 +15,7 @@ from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
+from django.db.models import F
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -138,6 +139,19 @@ class PaymentSweepDraftTests(ProposalSweepBase):
             tasks.task_check_pending_proposal_payments()
         return [args[0].id for args, _kwargs in mock_check.call_args_list]
 
+    def hashes_asked_by_one_run(self, payment_status=Proposal.HORIZON_ERROR):
+        with patch(VERIFY_PAYMENT, side_effect=verifies(payment_status)) as mock_verify:
+            tasks.task_check_pending_proposal_payments()
+        return [kwargs['transaction_hash'] for _args, kwargs in mock_verify.call_args_list]
+
+    def let_time_pass(self, delta):
+        """Move every timestamp of every row ``delta`` into the past."""
+        Proposal.objects.update(
+            created_at=F('created_at') - delta,
+            last_updated_at=F('last_updated_at') - delta,
+            payment_not_found_since=F('payment_not_found_since') - delta,
+        )
+
     def test_staged_changes_of_existing_proposals_are_swept_before_unpaid_drafts(self):
         draft = self.draft(460)
         update = self.pending(470)
@@ -166,6 +180,72 @@ class PaymentSweepDraftTests(ProposalSweepBase):
         swept = self.swept_ids_in_order()
         self.assertEqual(swept, [newest.id, waiting.id])
         self.assertNotIn(hidden.id, swept)
+
+    @override_settings(PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS=1)
+    def test_unpaid_drafts_the_sweep_never_reached_leave_it_with_the_timeout(self):
+        oldest, older, newest = (self.draft(900 + 10 * index) for index in range(3))
+
+        asked = [self.hashes_asked_by_one_run()]
+        for _period in range(2):
+            self.let_time_pass(settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT + timedelta(minutes=1))
+            asked.append(self.hashes_asked_by_one_run())
+
+        # Only the newest draft fits in a run.  The two behind it must not take its place one
+        # timeout after another: they have waited as long as it has.
+        self.assertEqual(asked, [[newest.transaction_hash], [], []])
+
+    def test_an_unpaid_draft_is_swept_until_the_timeout_after_it_was_created(self):
+        draft = self.draft(940)
+
+        self.let_time_pass(settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT - timedelta(minutes=1))
+        self.assertEqual(self.swept_ids_in_order(), [draft.id])
+        self.let_time_pass(timedelta(minutes=2))
+        self.assertEqual(self.swept_ids_in_order(), [])
+
+    def test_a_draft_re_armed_by_an_operator_is_swept_again(self):
+        draft = self.draft(950)
+        self.let_time_pass(settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT + timedelta(minutes=1))
+        self.assertEqual(self.swept_ids_in_order(), [])
+
+        call_command('rearm_proposal_payment_check', draft.id, action=Proposal.TO_CREATE, stdout=StringIO())
+
+        self.assertEqual(self.swept_ids_in_order(), [draft.id])
+
+    def test_re_arming_a_published_proposal_keeps_its_last_update_time(self):
+        proposal = self.pending(960, action=Proposal.TO_SUBMIT)
+        last_updated_at = proposal.last_updated_at
+
+        call_command('rearm_proposal_payment_check', proposal.id, action=Proposal.TO_SUBMIT, stdout=StringIO())
+
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.last_updated_at, last_updated_at)
+
+    def test_an_asset_draft_whose_payment_waits_for_a_conflicting_proposal_stays_in_the_sweep(self):
+        make_asset_proposal_raw(transaction_hash=distinct_hash(970), proposal_status=Proposal.QUEUED)
+        blocked = make_asset_proposal_raw(transaction_hash=distinct_hash(980), draft=True, action=Proposal.TO_CREATE)
+
+        asked = []
+        for _run in range(3):
+            asked.append(self.hashes_asked_by_one_run(Proposal.FINE))
+            self.let_time_pass(settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT * 0.6)
+
+        self.assertEqual(asked, [[blocked.transaction_hash]] * 3)
+        blocked.refresh_from_db()
+        self.assertTrue(blocked.draft)
+        self.assertEqual(blocked.action, Proposal.TO_CREATE)
+
+    def test_check_payment_still_promotes_a_draft_that_left_the_sweep(self):
+        draft = self.draft(990)
+        self.let_time_pass(settings.PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT + timedelta(minutes=1))
+
+        with patch(VERIFY_PAYMENT, side_effect=verifies()) as mock_verify:
+            response = APIClient().post('/api/proposal/{0}/check_payment/'.format(draft.id))
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(mock_verify.call_count, 1)
+        draft.refresh_from_db()
+        self.assertFalse(draft.draft)
+        self.assertEqual(draft.action, Proposal.NONE)
 
 
 class DraftCreationTests(TestCase):

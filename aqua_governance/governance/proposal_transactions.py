@@ -678,11 +678,15 @@ def _apply_asset_create_transaction(proposal, transition, result):
             if status == proposal.FINE:
                 asset_conflict = find_active_asset_proposal_conflict(proposal=locked_proposal)
                 if asset_conflict is not None:
-                    # A found payment stops the not-found clock, so the sweep keeps retrying
-                    # until the conflicting proposal is done.
+                    # A found payment stops the not-found clock and renews the draft's
+                    # waiting time, so the sweep keeps retrying until the conflicting
+                    # proposal is done.
                     locked_proposal.payment_status = status
                     locked_proposal.payment_not_found_since = None
-                    locked_proposal.save(update_fields=['payment_status', 'payment_not_found_since'])
+                    locked_proposal.last_updated_at = timezone.now()
+                    locked_proposal.save(
+                        update_fields=['payment_status', 'payment_not_found_since', 'last_updated_at'],
+                    )
                     proposal.refresh_from_db()
                     return {
                         'outcome': 'asset_proposal_conflict',

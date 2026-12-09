@@ -413,6 +413,11 @@ so three properties of it are load-bearing:
   `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` per run. Anyone can create a draft, so their number
   must not set the length of a run or delay a paid update or submit. A draft left out of a
   run is still confirmed by its own `/check_payment/` call.
+- **A draft leaves the sweep after `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT`** counted from its
+  `last_updated_at`, whether or not a run reached it, so a backlog beyond the cap clears in
+  one timeout instead of one cap's worth per timeout. For a draft, `last_updated_at` is its
+  creation time, renewed by `rearm_proposal_payment_check` and by a found payment that waits
+  for a conflicting asset proposal.
 
 ### Task Call Chain
 
@@ -586,7 +591,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 14. **Operator commands** (`manage.py`, no other management commands exist):
     - `backfill_consumed_transactions [--dry-run]` — rebuilds the ledger from `Proposal.transaction_hash` and `HistoryProposal.transaction_hash`, skipping in-flight `TO_CREATE` rows. Idempotent; the same code migration `0031` runs. **Mandatory once after any deploy of this app that follows the migration.**
-    - `rearm_proposal_payment_check <id> --action <ACTION> [--unhide]` — clears `payment_check_rejected_hash` and `payment_not_found_since`, resets `payment_status`, re-sets `action`. The only remedy for a terminal verdict, since `action` and `payment_status` are in `ProposalAdmin.readonly_fields`. Re-arming a rejected creation with `--action TO_CREATE` puts its rejected hash back into `transaction_hash`, and refuses if another proposal holds that hash. Logs the before/after at ERROR; does **not** un-burn a claimed hash and does not restore `draft`.
+    - `rearm_proposal_payment_check <id> --action <ACTION> [--unhide]` — clears `payment_check_rejected_hash` and `payment_not_found_since`, resets `payment_status`, re-sets `action`, and on a draft sets `last_updated_at` to now so the sweep checks it again. The only remedy for a terminal verdict, since `action` and `payment_status` are in `ProposalAdmin.readonly_fields`. Re-arming a rejected creation with `--action TO_CREATE` puts its rejected hash back into `transaction_hash`, and refuses if another proposal holds that hash. Logs the before/after at ERROR; does **not** un-burn a claimed hash and does not restore `draft`.
 
 ---
 
