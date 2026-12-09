@@ -1,5 +1,6 @@
 import json
 from decimal import Decimal
+from unittest.mock import Mock, patch
 
 from django.conf import settings
 from django.test import TestCase
@@ -10,6 +11,7 @@ from aqua_governance.governance.parser import parse_vote
 from aqua_governance.governance.serializers import LogVoteSerializer
 from aqua_governance.governance.task_logic.proposal_finalization import (
     _sum_votes_for_proposal,
+    _update_ice_circulating_supply,
 )
 from aqua_governance.governance.tests._factories import (
     patch_ice_circulating_supply,
@@ -297,3 +299,37 @@ class LogVoteSerializerTests(TestCase):
         self.assertEqual(Decimal(data['voted_amount']), Decimal('700'))
         self.assertIn('claimed', data)
         self.assertTrue(data['claimed'])
+
+
+class IceSupplyReadTests(TestCase):
+    """The final tally takes the ICE supply only from an answer that holds a finite number."""
+
+    def update_from(self, json_answer):
+        answer = Mock(status_code=200)
+        if isinstance(json_answer, Exception):
+            answer.json.side_effect = json_answer
+        else:
+            answer.json.return_value = json_answer
+        proposal = _make_voted_proposal()
+        Proposal.objects.filter(pk=proposal.pk).update(ice_circulating_supply=Decimal('123'))
+        proposal.refresh_from_db()
+        with patch('aqua_governance.governance.task_logic.proposal_finalization.requests.get', return_value=answer):
+            fresh = _update_ice_circulating_supply(proposal)
+        if fresh:
+            proposal.save(update_fields=['ice_circulating_supply'])
+        proposal.refresh_from_db()
+        return fresh, proposal.ice_circulating_supply
+
+    def test_a_number_the_column_holds_is_taken(self):
+        for amount, stored in [('10000', Decimal('10000')), (0, Decimal('0')), (-5, Decimal('-5')),
+                               ('9999999999999', Decimal('9999999999999'))]:
+            with self.subTest(amount=amount):
+                self.assertEqual(self.update_from({'ice_supply_amount': amount}), (True, stored))
+
+    def test_an_answer_without_a_number_the_column_holds_is_not_taken(self):
+        for json_answer in [ValueError('not JSON'), {}, [], {'ice_supply_amount': 'many'},
+                            {'ice_supply_amount': 'NaN'}, {'ice_supply_amount': float('inf')},
+                            {'ice_supply_amount': True}, {'ice_supply_amount': 1e13},
+                            {'ice_supply_amount': '1e13'}, {'ice_supply_amount': 1e300}]:
+            with self.subTest(json_answer=json_answer):
+                self.assertEqual(self.update_from(json_answer), (False, Decimal('123')))

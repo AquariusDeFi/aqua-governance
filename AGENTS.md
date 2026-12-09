@@ -491,7 +491,12 @@ Registered in `aqua_governance/governance/urls.py`.
 
 All three staging serializers reject a `transaction_hash` already held by another
 proposal's hash column (`__iexact`) or already present in `ConsumedTransaction` — a
-pre-payment 400 rather than an unrecoverable promotion failure. `serializers.py` (v1)
+pre-payment 400 rather than an unrecoverable promotion failure. That check is a read. When
+another request writes the same value to the same column after it (`transaction_hash` on
+create, `new_transaction_hash` on update and submit), the column's unique constraint refuses
+the write and the request gets the same 400. The constraint compares exact values, so this
+covers neither the other hash column nor the same hash in another letter case. Any other
+integrity error of the write is raised as it is. `serializers.py` (v1)
 holds **read** serializers only; it no longer has a create path.
 
 ### `get_queryset()` Dynamic Filtering (ProposalViewSet)
@@ -540,7 +545,6 @@ Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
 | Setting | Value |
 |---------|-------|
 | `PROPOSAL_LEGACY_MEMO_ACCEPTED` | `True`. Whether `sha256(text_html)` is still accepted alongside the canonical `AQUA-GOV\|v1\|…` memo. Flip to `False` for v3 — an env flip with a deploy-free rollback, and the step that can strand an in-flight payment |
-| `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. A rate needs a shared `CACHES['default']` (e.g. Redis): the default cache is per process |
 | `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` | 24 h (`PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS`). How long the sweep keeps asking Horizon about a pending hash it has never found |
 | `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` | 100. How many unpaid drafts one sweep run asks Horizon about, newest first; staged changes of existing proposals are not capped |
 
@@ -573,7 +577,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 4. **Legacy v1 date cutoff**: `ProposalsView` (v1) hardcodes `created_at__lte=datetime(2022, 4, 15)`. Any proposal created after this date is invisible via the v1 API.
 
-5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request leaves `ice_circulating_supply` at its default, as a non-200 answer does. Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
+5. **`Proposal.save()` makes an outbound HTTP call on insert**: it fetches `ICE_CIRCULATING_URL` with a 10 s timeout; a failed request, a non-200 answer and an answer whose `ice_supply_amount` is not a number the column can store (a boolean, NaN, infinity, 10^13 or more) leave `ice_circulating_supply` at its default; zero and negative numbers are stored (`models.read_ice_supply_amount`, which the final tally uses too). Every test that creates a `Proposal` must wrap it in `_factories.patch_ice_circulating_supply()`.
 
 6. **Staged `new_*` update pattern**: Updates/submits do not apply immediately. Fields are staged in `new_title`, `new_text`, `new_transaction_hash`, `new_envelope_xdr`, `new_start_at`, `new_end_at`, with `action` set. `check_transaction()` promotes them later (beat sweep or `/check_payment/`) — and promotes the transition it *verified*, never the staged columns re-read after the fact, since they can change in between.
 
