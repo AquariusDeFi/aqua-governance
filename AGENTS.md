@@ -542,7 +542,6 @@ Amounts are compared exactly, as `Decimal`. A 900,000 payment does not satisfy a
 | Setting | Value |
 |---------|-------|
 | `PROPOSAL_LEGACY_MEMO_ACCEPTED` | `True`. Whether `sha256(text_html)` is still accepted alongside the canonical `AQUA-GOV\|v1\|…` memo. Flip to `False` for v3 — an env flip with a deploy-free rollback, and the step that can strand an in-flight payment |
-| `PROPOSAL_PAYMENT_CHECK_THROTTLE_RATE` | `''` (off), wired to the `proposal_payment_check` DRF throttle scope. A rate needs a shared `CACHES['default']` (e.g. Redis): the default cache is per process |
 | `PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT` | 24 h (`PROPOSAL_PAYMENT_NOT_FOUND_TIMEOUT_HOURS`). How long the sweep keeps asking Horizon about a pending hash it has never found |
 | `PROPOSAL_PAYMENT_SWEEP_MAX_DRAFTS` | 100. How many unpaid drafts one sweep run asks Horizon about, newest first; staged changes of existing proposals are not capped |
 
