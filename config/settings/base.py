@@ -180,6 +180,13 @@ REST_FRAMEWORK = {
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
     ],
+    'DEFAULT_PARSER_CLASSES': [
+        'aqua_governance.governance.request_parsers.NestingLimitedJSONParser',
+        'rest_framework.parsers.FormParser',
+        'rest_framework.parsers.MultiPartParser',
+    ],
+    # The API is public and reads no credentials; the admin authenticates through Django's own session middleware.
+    'DEFAULT_AUTHENTICATION_CLASSES': [],
 }
 
 # CORS headers settings

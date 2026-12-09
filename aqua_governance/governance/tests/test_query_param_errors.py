@@ -1,13 +1,18 @@
-"""Malformed query parameters and over-long fields get a 400; unknown ordering names are ignored."""
+"""Malformed query parameters and over-long fields get a 400; unknown ordering names are ignored.
+
+A page size above the cap is served at the cap, and a JSON body nested too deeply is a 400.
+The API reads no Basic or session credentials.
+"""
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
 
 from rest_framework.test import APIClient
 
-from aqua_governance.governance.models import Proposal
+from aqua_governance.governance.models import LogVote, Proposal
 from aqua_governance.governance.tests._factories import (
     DEFAULT_PROPOSED_BY,
     distinct_hash,
@@ -113,3 +118,52 @@ class QueryParamErrorTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(list(response.json()), ['discord_username'])
         self.assertFalse(Proposal.objects.filter(transaction_hash=distinct_hash(5010)).exists())
+
+    def test_a_page_size_above_the_cap_is_served_at_the_cap(self):
+        proposal = make_general_proposal()
+        LogVote.objects.bulk_create(
+            LogVote(
+                proposal=proposal,
+                account_issuer=DEFAULT_PROPOSED_BY,
+                claimable_balance_id='{0:072x}'.format(index),
+                transaction_link='https://horizon.stellar.org/claimable_balances/{0}/transactions'.format(index),
+                vote_choice=LogVote.VOTE_FOR,
+                asset_code='governICE',
+                amount='1.0000000',
+                original_amount='1.0000000',
+                created_at=timezone.now(),
+            )
+            for index in range(1001)
+        )
+
+        for limit in ('1000', '100000'):
+            with self.subTest(limit=limit):
+                response = self.client.get('/api/votes-for-proposal/', {'proposal_id': proposal.id, 'limit': limit})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['count'], 1001)
+                self.assertEqual(len(response.json()['results']), 1000)
+                self.assertIsNotNone(response.json()['next'])
+
+    def test_a_json_body_nested_deeper_than_the_parser_allows_is_a_400(self):
+        response = self.client.post(
+            '/api/proposal/', '[' * 100000 + ']' * 100000, content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('detail', response.json())
+
+    def test_the_api_does_not_check_basic_or_session_credentials(self):
+        operator = User.objects.create_superuser('operator', 'operator@example.com', None)
+        wrong = self.client.get('/api/proposal-queue/', HTTP_AUTHORIZATION='Basic b3BlcmF0b3I6d3Jvbmc=')
+        malformed = self.client.get('/api/proposal-queue/', HTTP_AUTHORIZATION='Basic !!!')
+
+        self.assertEqual(wrong.status_code, 200)
+        self.assertEqual(malformed.status_code, 200)
+
+        self.client.force_login(operator)
+        admin = self.client.get('/open/cms/')
+        api = self.client.get('/api/proposal-queue/')
+
+        self.assertEqual(admin.status_code, 200)
+        self.assertEqual(api.status_code, 200)

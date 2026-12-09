@@ -136,7 +136,8 @@ aqua-governance/
     │   ├── consumed_transaction_backfill.py  # shared by migration 0031 and the command
     │   ├── db_locks.py        # advisory locks: asset transition, payment sweep
     │   ├── filters.py         # DRF filter backends (status, owner, vote_owner)
-    │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param)
+    │   ├── pagination.py      # CustomPageNumberPagination (adds ?limit= param, capped at 1000)
+    │   ├── request_parsers.py # NestingLimitedJSONParser (too-deep JSON is a 400)
     │   ├── tasks.py           # All Celery tasks
     │   ├── task_logic/        # vote indexing + proposal finalization helpers
     │   ├── parser.py          # generate_vote_key, parse_vote (CB → LogVote)
@@ -465,7 +466,7 @@ Registered in `aqua_governance/governance/urls.py`.
 | `/api/votes-for-proposal/` | `proposal_id` | integer | Filter votes by proposal; a non-integer is a 400 |
 | Any | `ordering` | field names | Override sort order. On `/api/proposal/` only list-serializer fields that are model columns are accepted; other names are ignored |
 | Any on the proposal and vote lists | any | — | A value containing a NUL character is a 400 |
-| Any | `limit` | integer | Override page size (default 30) |
+| Any | `limit` | integer | Override page size (default 30, at most 1000; a larger value is served as 1000) |
 
 ### Serializer Classes (v2)
 
@@ -552,7 +553,7 @@ Both are PostgreSQL advisory locks and both must stay distinct.
 
 ## 9. Important Patterns and Gotchas
 
-1. **No authentication, and no ownership check either.** All API endpoints are `AllowAny`, and *nothing* in the request proves ownership: the posted envelope is unsigned, so any caller can name any source account, and Horizon hands out the signed envelope of any past transaction on request. `ProposalViewSet._reject_declared_owner_mismatch()` (formerly `_check_owner_permissions()`, a name that no longer exists) compares the declared envelope source to `proposed_by` **as an input-consistency check only** — it exists to give an honest client with the wrong wallet connected a legible 403. Do not put a security decision behind it. Authorization is the on-chain payment, checked at promotion time (§4). Consequently, **staging is open**: anyone can overwrite another account's `new_title` / `new_text` / `new_transaction_hash`. That is a known, documented residual — the fix is that promotion refuses to apply what the payment does not attest, not a check at the staging layer.
+1. **No authentication, and no ownership check either.** All API endpoints are `AllowAny` and `REST_FRAMEWORK` sets no authentication classes, so the API reads no Basic or session credentials (the admin keeps Django's session login), and *nothing* in the request proves ownership: the posted envelope is unsigned, so any caller can name any source account, and Horizon hands out the signed envelope of any past transaction on request. `ProposalViewSet._reject_declared_owner_mismatch()` (formerly `_check_owner_permissions()`, a name that no longer exists) compares the declared envelope source to `proposed_by` **as an input-consistency check only** — it exists to give an honest client with the wrong wallet connected a legible 403. Do not put a security decision behind it. Authorization is the on-chain payment, checked at promotion time (§4). Consequently, **staging is open**: anyone can overwrite another account's `new_title` / `new_text` / `new_transaction_hash`. That is a known, documented residual — the fix is that promotion refuses to apply what the payment does not attest, not a check at the staging layer.
 
 2. **QuillField serializer quirk**: `serializer_fields.QuillField.get_attribute()` hardcodes `instance.text.html` regardless of the field name. This works for `text` fields but must be overridden for `new_text`. `to_internal_value` refuses HTML that `utils.rich_text.sanitize_proposal_html` would change (a 400 before payment; the memo commits to the exact text, so it is never rewritten) and wraps accepted HTML in a `Quill` object with empty delta. `to_representation` returns the HTML through the same allow-list, and an empty string for a stored value that is not a string; the admin editor widget receives the text the same way.
 

@@ -1,13 +1,16 @@
 import json
+import os
+import runpy
 from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
 
 from django_quill.quill import Quill
@@ -1102,3 +1105,22 @@ class ProposalAdminPermissionTests(TestCase):
         self.assertTrue(self.admin.has_add_permission(request))
         self.assertTrue(self.admin.has_change_permission(request))
         self.assertTrue(self.admin.has_view_permission(request))
+
+
+class ProductionAdminCookieTests(SimpleTestCase):
+    def test_production_settings_send_the_admin_cookies_over_https_only(self):
+        production_environment = {
+            'ADMINS': '[]',
+            'ALLOWED_HOSTS': 'governance.example.org',
+            'SECRET_KEY': 'production-settings-test-key',
+            'DATABASE_URL': 'postgres://localhost/unused',
+            'EMAIL_URL': 'consolemail://',
+            'SERVER_EMAIL': 'noreply@example.org',
+            'CELERY_BROKER_URL': 'memory://',
+            'SENTRY_DSN': '',
+        }
+        with patch.dict(os.environ, production_environment):
+            production = runpy.run_path(os.path.join(settings.BASE_DIR, 'config', 'settings', 'prod.py'))
+
+        self.assertIs(production['SESSION_COOKIE_SECURE'], True)
+        self.assertIs(production['CSRF_COOKIE_SECURE'], True)
