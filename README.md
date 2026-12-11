@@ -132,3 +132,76 @@ aqua_governance/
   and AI agents (architecture, lifecycle, tasks, models, gotchas). `CLAUDE.md`
   points to the same file.
 - Discussion: Aquarius Discord `#governance-voting` — <https://discord.gg/sgzFscHp4C>.
+
+## DAO governance
+
+Apply the Django migrations first. Set `SOROBAN_RPC_URL`, `NETWORK_PASSPHRASE`,
+`DAO_CONTRACT_ID` and the inclusive `DAO_DEPLOYMENT_LEDGER` to start the
+listener. It reads completed operations and storage from each ledger's
+`LedgerCloseMeta`. Its PostgreSQL cursor advances atomically with the proposal,
+tally and ballot changes. The default batch size is 16 ledgers per five-second
+tick. The health endpoint returns HTTP 503 when indexing is stale for five
+minutes or the observed lag exceeds `DAO_MAX_LAG_LEDGERS` (default 60).
+
+Point `DAO_ARCHIVE_RPC_URL` at a full-history Stellar RPC for the same network
+to recover ledgers outside the live RPC window. An operator can also download
+the contiguous Stellar ledger metadata batches for the gap from the network's
+public ledger archive, decompress them to raw `LedgerCloseMetaBatch` XDR and
+run `python manage.py sync_dao_governance --archive-file ledgers.xdr` for each
+batch in order. Gzip-wrapped XDR is accepted directly. The command checks
+header hashes, continuity and the next required sequence and resumes at its
+committed cursor after interruption. Run `python manage.py sync_dao_governance`
+to apply the next live batch. Retain the Classic database and content preimages
+when restoring a service, so public IDs and proposal text survive recovery.
+
+Set `DAO_RELEASE_WEEK` to the release Monday in UTC (`YYYY-MM-DD`) to close it
+in the booking API. Finish active Classic votes and run
+`python manage.py export_dao_proposals --stage binding > governance-import.json` before the
+operator import. Each record contains `legacy_id`, `creator`, `proposal_type`,
+`content_hash`, `content_version`, `actions` and `voting_starts`. A null
+start means an open discussion. The content hash is the lowercase hexadecimal
+SHA-256 of the canonical governance CREATE payload for the current author,
+type, title and HTML. The proposal ID and booking start travel independently.
+
+After the listener has caught up and the import is reconciled, switch
+`DAO_VOTING_ENABLED` on. The existing proposal and asset-create routes accept
+title, HTML text, creator and proposal type. Asset creation also accepts the
+asset contract address or Classic code and issuer. The update and submit
+routes return DAO invocation arguments. The owner's wallet submits the call
+and pays its configured deposit. The backend displays content only when it
+matches the on-chain hash. Existing Classic proposal detail and vote history
+remain available. DAO proposals include a `dao` object with the on-chain
+proposal ID (`contract_id`), hash, version, actions, status, outcome, frozen
+quorum in basis points, epoch supply and used added supply.
+`GET /api/proposal/{id}/ballots/` lists the latest split ballot per voter and
+accepts a `voter` address filter. The existing `/api/votes-for-proposal/` route
+returns the same ballots for a DAO proposal selected by `proposal_id`. Its five amounts are decimal strings in raw
+contract units. The outer proposal and queue timestamps keep the historical
+inclusive end-of-week format.
+
+Supply the dedicated network fee-payer seed in `DAO_KEEPER_SECRET` to run
+permissionless DAO finalization and execution. Keep the existing asset-registry
+manager key as an operator fallback. The DAO job persists one signed,
+time-bounded transaction before submission and polls it across restarts. The
+Classic registry execution job is disabled at cutover.
+
+During the DAO shadow period, imported Classic discussions retain their original
+booking, editing and result paths. At binding, run `export_dao_proposals --stage binding` for prepaid slots only.
+Close Classic edits, new proposals and new bookings before running
+`export_dao_proposals --stage cutover`. Import its new prepaid slots first,
+then the remaining open discussions with their final paid content. A newly paid Classic slot is exported with the same legacy ID and voting
+term for `import_legacy_booking`. A changed content hash or version blocks
+export and is reported by the health endpoint. Reconcile the commitment through
+the creator-authorized contract update before switching. The operator import
+cannot overwrite the creator's content. Wait for healthy indexed coverage,
+zero outstanding imports and `import_ready` before enabling DAO writes. Run
+`sync_dao_governance` at cutover to publish staged contract fields on the
+existing proposal rows.
+
+Apply migrations and run the continuous DAO listener from the actual instance
+creation ledger. An existing cursor fills missing history from the same
+verified deployment using the configured archive source or archive replay.
+The local `/api/dao-vote-snapshot/?at=<unix>` response binds the last close
+at or before the timestamp to a network, contract, proposal and content digest.
+Voting terms include their start and exclude their end. Uncovered timestamps
+return 503. Each page carries the same digest of the complete result.

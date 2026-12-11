@@ -2,6 +2,7 @@ from django.urls import include, path
 
 from rest_framework import routers
 
+from aqua_governance.governance.dao.samples import DaoVoteSnapshot
 from aqua_governance.governance.health import health
 from aqua_governance.governance.views import (
     AssetProposalViewSet,
@@ -23,6 +24,7 @@ api_router.register(r'proposal-queue', ProposalQueueViewSet, basename='proposal_
 
 
 urlpatterns = [
+    path('dao-vote-snapshot/', DaoVoteSnapshot.as_view(), name='dao-vote-snapshot'),
     path('health/', health, name='health'),
     path('', include(api_router.urls)),
 ]
