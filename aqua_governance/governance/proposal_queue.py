@@ -106,7 +106,8 @@ def is_within_booking_horizon(
         booking_horizon_weeks=booking_horizon_weeks,
     )
     return (
-        start_at_utc >= min_booking_datetime
+        start_at_utc.date().isoformat() != settings.DAO_RELEASE_WEEK
+        and start_at_utc >= min_booking_datetime
         and end_at_utc <= max_booking_datetime
     )
 

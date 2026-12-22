@@ -16,6 +16,7 @@ from aqua_governance.governance.asset_tokens import (
     normalize_asset_value,
     serialize_asset_proposal_conflict,
 )
+from aqua_governance.governance.dao.api import ProposalDataSerializer, ProposalRepresentation
 from aqua_governance.governance.db_locks import acquire_proposal_transition_lock
 from aqua_governance.governance.exceptions import AssetProposalConflictError, ASSET_PROPOSAL_CONFLICT_DETAIL
 from aqua_governance.governance.models import (
@@ -258,7 +259,8 @@ def _map_asset_validation_error(message: str):
 # ---------------------------------------------------------------------------
 # List / Detail serializers (flat, keep Proposal.asset_* fields)
 # ---------------------------------------------------------------------------
-class ProposalListSerializer(serializers.ModelSerializer):
+class ProposalListSerializer(ProposalRepresentation, serializers.ModelSerializer):
+    dao = ProposalDataSerializer(read_only=True)
     text = QuillField()
     logvote_set = LogVoteSerializer(many=True)
     payment_verification_status = serializers.SerializerMethodField()
@@ -267,6 +269,7 @@ class ProposalListSerializer(serializers.ModelSerializer):
         model = Proposal
         fields = [
             "id",
+            'dao',
             "proposed_by",
             "title",
             "text",
@@ -323,7 +326,8 @@ class ProposalListSerializer(serializers.ModelSerializer):
         return obj.payment_verification_status
 
 
-class ProposalDetailSerializer(serializers.ModelSerializer):
+class ProposalDetailSerializer(ProposalRepresentation, serializers.ModelSerializer):
+    dao = ProposalDataSerializer(read_only=True)
     text = QuillField()
     history_proposal = HistoryProposalSerializer(read_only=True, many=True)
     payment_verification_status = serializers.SerializerMethodField()
@@ -332,6 +336,7 @@ class ProposalDetailSerializer(serializers.ModelSerializer):
         model = Proposal
         fields = [
             "id",
+            'dao',
             "version",
             "proposed_by",
             "title",

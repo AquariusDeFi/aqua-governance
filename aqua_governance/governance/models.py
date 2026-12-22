@@ -4,6 +4,7 @@ from decimal import Decimal
 import requests
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 
 from aqua_governance.governance.onchain_actions import derive_proposal_onchain_action_args
@@ -196,7 +197,7 @@ class Proposal(AssetProposalInfo):
     proposed_by = models.CharField(max_length=56)
     title = models.CharField(max_length=256)
     text = QuillField()
-    version = models.PositiveSmallIntegerField(default=1)
+    version = models.PositiveBigIntegerField(default=1)
 
     vote_for_issuer = models.CharField(max_length=56)
     vote_against_issuer = models.CharField(max_length=56)
@@ -232,15 +233,15 @@ class Proposal(AssetProposalInfo):
     # afresh.
     payment_retry_alerted = models.CharField(max_length=64, null=True, blank=True)
 
-    vote_for_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
-    vote_against_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
-    vote_abstain_result = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True, null=True)
+    vote_for_result = models.DecimalField(decimal_places=7, max_digits=40, default=0, blank=True, null=True)
+    vote_against_result = models.DecimalField(decimal_places=7, max_digits=40, default=0, blank=True, null=True)
+    vote_abstain_result = models.DecimalField(decimal_places=7, max_digits=40, default=0, blank=True, null=True)
 
     transaction_hash = models.CharField(max_length=64, unique=True, null=True)
     envelope_xdr = models.TextField(null=True, blank=True)
 
     aqua_circulating_supply = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True)
-    ice_circulating_supply = models.DecimalField(decimal_places=7, max_digits=20, default=0, blank=True)
+    ice_circulating_supply = models.DecimalField(decimal_places=7, max_digits=40, default=0, blank=True)
     percent_for_quorum = models.PositiveSmallIntegerField(blank=True, default=20)
     # The quorum rule proposal_outcome applies: separate side when True, pooled when False.
     separate_side_quorum = models.BooleanField(default=True)
@@ -556,7 +557,7 @@ class LogVote(models.Model):
 
 
 class HistoryProposal(models.Model):
-    version = models.PositiveSmallIntegerField()
+    version = models.PositiveBigIntegerField()
     hide = models.BooleanField(default=False)
 
     title = models.CharField(max_length=256)
@@ -570,3 +571,89 @@ class HistoryProposal(models.Model):
 
     def __str__(self):
         return 'History proposal ' + str(self.id)
+
+
+class DaoCursor(models.Model):
+    """Last completely applied ledger for the configured network and deployment."""
+    contract = models.CharField(max_length=56)
+    network = models.CharField(max_length=256)
+    deployment = models.PositiveBigIntegerField()
+    ledger = models.PositiveBigIntegerField()
+    ledger_hash = models.CharField(max_length=64, blank=True)
+    observed_tip = models.PositiveBigIntegerField(default=0)
+    checked_at = models.DateTimeField(null=True)
+
+
+class DaoLedger(models.Model):
+    sequence = models.PositiveBigIntegerField(primary_key=True)
+    ledger_hash = models.CharField(max_length=64)
+    closed_at = models.PositiveBigIntegerField(db_index=True)
+
+
+class DaoProposalTerm(models.Model):
+    contract_id = models.PositiveBigIntegerField(db_index=True)
+    ledger = models.ForeignKey(DaoLedger, on_delete=models.CASCADE)
+    starts = models.PositiveBigIntegerField()
+    ends = models.PositiveBigIntegerField()
+    status = models.PositiveSmallIntegerField()
+
+    class Meta:
+        unique_together = [('contract_id', 'ledger')]
+
+
+class DaoBallotChange(models.Model):
+    contract_id = models.PositiveBigIntegerField(db_index=True)
+    voter = models.CharField(max_length=56)
+    ledger = models.ForeignKey(DaoLedger, on_delete=models.CASCADE)
+    amounts = models.JSONField()
+
+    class Meta:
+        unique_together = [('contract_id', 'voter', 'ledger')]
+
+
+class DaoProposal(models.Model):
+    linked_classic = models.BooleanField(default=True)
+    # Fields awaiting cutover for a linked Classic record. Ledger projection continues in shadow.
+    shadow_fields = models.JSONField(default=dict, encoder=DjangoJSONEncoder)
+    last_keeper_attempt = models.PositiveBigIntegerField(default=0)
+    proposal = models.OneToOneField(Proposal, on_delete=models.PROTECT, related_name='dao')
+    contract_id = models.PositiveBigIntegerField(unique=True)
+    legacy_id = models.PositiveBigIntegerField(null=True, unique=True)
+    content_hash = models.CharField(max_length=64, db_index=True)
+    content_version = models.PositiveBigIntegerField()
+    actions = models.JSONField(default=list)
+    status = models.PositiveIntegerField()
+    outcome = models.CharField(max_length=16, default='', blank=True)
+    quorum_bps = models.PositiveSmallIntegerField(null=True)
+    epoch_supply = models.DecimalField(max_digits=39, decimal_places=0, null=True)
+    added_supply = models.DecimalField(max_digits=39, decimal_places=0, default=0)
+
+
+class DaoBallot(models.Model):
+    proposal = models.ForeignKey(DaoProposal, on_delete=models.CASCADE, related_name='ballots')
+    voter = models.CharField(max_length=56, db_index=True)
+    votes_for = models.DecimalField(max_digits=39, decimal_places=0)
+    votes_against = models.DecimalField(max_digits=39, decimal_places=0)
+    votes_abstain = models.DecimalField(max_digits=39, decimal_places=0)
+    base = models.DecimalField(max_digits=39, decimal_places=0)
+    added = models.DecimalField(max_digits=39, decimal_places=0)
+    ledger = models.PositiveBigIntegerField()
+
+    class Meta:
+        unique_together = [('proposal', 'voter')]
+
+
+class DaoContent(models.Model):
+    """An untrusted preimage becomes visible only after a matching on-chain commitment."""
+    digest = models.CharField(primary_key=True, max_length=64)
+    title = models.CharField(max_length=256)
+    html = models.TextField()
+
+
+class DaoSubmission(models.Model):
+    """Single in-flight fee-payer transaction, durable across worker restarts."""
+    proposal = models.ForeignKey(DaoProposal, on_delete=models.PROTECT)
+    method = models.CharField(max_length=32)
+    tx_hash = models.CharField(max_length=64)
+    envelope = models.TextField()
+    expires_at = models.PositiveBigIntegerField()
